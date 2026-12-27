@@ -1,0 +1,27 @@
+# Node / TypeScript
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+npm-debug.log*
+
+# Environment & secrets (keep .env.example committed)
+.env
+.env.*
+!.env.example
+
+# Local SQLite database & WAL files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Python bridge virtual environment & caches
+bridge/.venv/
+**/__pycache__/
+*.py[cod]
+
+# OS / Editor
+.DS_Store
+Thumbs.db

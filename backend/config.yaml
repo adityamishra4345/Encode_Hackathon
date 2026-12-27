@@ -1,0 +1,54 @@
+collection_date: null # DEFAULT: read max(collected_at)
+timezone: Asia/Kolkata
+
+rate_card:
+  - [1, 5000]
+  - [10000, 12000]
+  - [50000, 40000]
+  - [250000, 120000]
+  - [1000000, 300000]
+
+mega_followers: 1000000
+default_budget_inr: 1000000
+
+eligibility:
+  window_days: 28
+  min_posts: 3
+
+publish:
+  half_life_weeks: 8
+  windows: 26
+  dorm_min_days: 7
+
+planner:
+  lambda: 0.3
+  beta: 0.0
+  epsilon: 0.000001
+  seed: 42
+
+portfolio:
+  k: 1
+  alpha: 0.5
+
+simulation:
+  draws: 10000
+  rho: 0.3
+
+rules:
+  trust_mode: absolute
+  reject_below: 0.4
+  borderline_below: 0.7
+  growth_above: 1.2
+  weak_mid_below: 0.0
+  strong_mid_above: 0.1
+  wide_percentile: 80
+
+llm:
+  mode: live
+  provider: groq
+  model: openai/gpt-oss-120b
+  reasoning_effort: low
+  price_in_per_million_usd: 0.33
+  price_out_per_million_usd: 0.71
+  usd_inr: 85.0
+  timeout_s: 20
