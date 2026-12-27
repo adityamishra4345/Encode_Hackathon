@@ -1,0 +1,14 @@
+# Environments & secrets
+.venv/
+.env
+__pycache__/
+*.py[cod]
+
+# Raw YouTube API payloads & processed tables (see data/data_note/DAY_3_DATA_NOTE.md)
+data/raw/
+data/splits/
+data/processed/
+*.zip
+
+# Contains raw YouTube video titles (regenerated locally by ml/topics/build_seeds.py)
+ml/topics/topic_seeds.json
