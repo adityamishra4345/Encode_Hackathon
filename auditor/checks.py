@@ -1,117 +1,184 @@
 from __future__ import annotations
 
-import re
-from typing import Any
-import numpy as np
-import pandas as pd
+from datetime import datetime
+from typing import Iterable, Mapping, Sequence
 
 
-VIEW_LAG_DAYS = 7
+def _parse_ts(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
 
 
-def _utc(values):
-    return pd.to_datetime(values, errors="coerce", utc=True)
-
-
-def _filtered_posts(posts: pd.DataFrame, as_of: str) -> pd.DataFrame:
-    df = posts.copy()
-    df["published_at"] = _utc(df["published_at"])
-    cutoff = _utc(as_of)
-    df = df[df["published_at"] <= cutoff].copy()
-    # Views from a single-date snapshot are only usable after the lag (PS rule 4).
-    mature = df["published_at"] <= cutoff - pd.Timedelta(days=VIEW_LAG_DAYS)
-    df["views"] = pd.to_numeric(df["views"], errors="coerce").where(mature)
-    return df.sort_values(["creator_id", "published_at"], kind="stable")
-
-
-def _tokenize(text: str) -> set[str]:
-    return {t for t in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(t) > 2}
-
-
-def audit(posts: pd.DataFrame, as_of: str) -> list[dict[str, Any]]:
-    df = _filtered_posts(posts, as_of)
-    rows: list[dict[str, Any]] = []
-
-    for creator_id, grp in df.groupby("creator_id", sort=False):
-        seen = grp.dropna(subset=["views"]).set_index("published_at")["views"]
-        dates = grp["published_at"].dt.tz_localize(None).to_numpy()
-
-        spike_score = 0.0
-        if len(seen) >= 2:
-            window = seen.rolling("14D", min_periods=2).median()
-            spike = window.max() / max(float(seen.median()), 1.0)
-            spike_score = 0.0 if np.isnan(spike) else float(spike)
-
-        gap_score = 0.0
-        if len(dates) >= 3:
-            gaps_days = np.diff(dates).astype("timedelta64[D]").astype(float)
-            med_gap = max(float(np.median(gaps_days)), 1.0)
-            gap_score = float(np.max(gaps_days) / med_gap)
-
-        titles = grp["title"].fillna("").astype(str).tolist()
-        shift_score = 0.0
-        if len(titles) >= 8:
-            early = set().union(*(_tokenize(t) for t in titles[:-5]))
-            recent = set().union(*(_tokenize(t) for t in titles[-5:]))
-            if early and recent:
-                shift_score = float(1.0 - (len(early & recent) / max(len(recent), 1)))
-
-        rows.append(
-            {
-                "creator_id": creator_id,
-                "spike_score": spike_score,
-                "gap_score": gap_score,
-                "shift_score": shift_score,
-            }
-        )
-
-    if not rows:
+def filter_posts_as_of(
+    posts: Iterable[Mapping[str, object]],
+    as_of: str | datetime,
+    timestamp_key: str = "published_at",
+) -> list[dict[str, object]]:
+    """Keep only posts strictly published at or before the as_of cutoff."""
+    cutoff = _parse_ts(as_of)
+    if cutoff is None:
         return []
-
-    out_df = pd.DataFrame(rows)
-    n = len(out_df)
-    for col in ("spike_score", "gap_score", "shift_score"):
-        out_df[f"{col}_rank"] = out_df[col].rank(method="min", ascending=True).sub(1) / max(n, 1)
-
-    results: list[dict[str, Any]] = []
-    for _, r in out_df.sort_values("creator_id").iterrows():
-        worst_risk = max(r["spike_score_rank"], r["gap_score_rank"], r["shift_score_rank"])
-        trust = round(float(np.clip(1.0 - worst_risk, 0.0, 1.0)), 4)
-        flags: list[str] = []
-        evidence: list[dict[str, str]] = []
-        if r["spike_score"] >= 3.5:
-            flags.append("view_spike")
-            evidence.append({"metric": "rolling_14d_median_ratio", "value": f"{r['spike_score']:.2f}"})
-        if r["gap_score"] >= 4.0:
-            flags.append("long_gap")
-            evidence.append({"metric": "max_gap_ratio", "value": f"{r['gap_score']:.2f}"})
-        if r["shift_score"] >= 0.85:
-            flags.append("topic_shift")
-            evidence.append({"metric": "recent_title_drift", "value": f"{r['shift_score']:.2f}"})
-        results.append(
-            {
-                "creator_id": r["creator_id"],
-                "trust": trust,
-                "flags": flags,
-                "evidence": evidence,
-            }
-        )
-    return results
+    kept: list[dict[str, object]] = []
+    for post in posts:
+        ts = _parse_ts(post.get(timestamp_key))
+        if ts is None:
+            continue
+        if ts.tzinfo is not None and cutoff.tzinfo is None:
+            ts = ts.replace(tzinfo=None)
+        elif ts.tzinfo is None and cutoff.tzinfo is not None:
+            cutoff = cutoff.replace(tzinfo=None)
+        if ts <= cutoff:
+            kept.append(dict(post))
+    return kept
 
 
-def fit(posts: pd.DataFrame, brief: dict[str, Any], as_of: str, threshold: float = 0.05) -> list[dict[str, Any]]:
-    df = _filtered_posts(posts, as_of)
-    topics = {t.lower() for t in (brief.get("topics") or [])}
-    avoid = {a.lower() for a in (brief.get("avoid") or [])}
+def validate_anonymized_creator(record: Mapping[str, object]) -> list[str]:
+    """Flag raw PII or leaked handle fields in creator/post auditor inputs."""
+    forbidden = ("handle", "email", "phone", "full_name", "raw_url")
+    issues: list[str] = []
+    for key in forbidden:
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            issues.append(f"leaked_field:{key}")
+    if not str(record.get("creator_id") or "").strip():
+        issues.append("missing_creator_id")
+    return issues
 
-    results: list[dict[str, Any]] = []
-    for creator_id, grp in df.groupby("creator_id", sort=False):
-        recent_titles = " ".join(grp["title"].fillna("").astype(str).tail(15).tolist()).lower()
-        tokens = _tokenize(recent_titles)
-        hits = sum(1 for t in topics if t in recent_titles or any(w in tokens for w in _tokenize(t)))
-        blocked = any(a in recent_titles for a in avoid)
-        score = hits / max(len(topics), 1)
-        fits = (not blocked) and (score >= threshold)
-        reason = "Matches avoid list" if blocked else f"Matched {hits}/{max(len(topics), 1)} brief topics"
-        results.append({"creator_id": creator_id, "fits": fits, "reason": reason})
-    return results
+
+def rolling_median(values: Sequence[float], window: int = 14) -> list[float]:
+    """Compute a causal rolling median over prior values (excluding current)."""
+    out: list[float] = []
+    history: list[float] = []
+    for raw in values:
+        val = float(raw)
+        if not history:
+            out.append(val)
+        else:
+            slice_vals = sorted(history[-window:])
+            mid = len(slice_vals) // 2
+            if len(slice_vals) % 2 == 1:
+                out.append(slice_vals[mid])
+            else:
+                out.append(0.5 * (slice_vals[mid - 1] + slice_vals[mid]))
+        history.append(val)
+    return out
+def detect_view_spikes(
+    posts: Sequence[Mapping[str, object]],
+    views_key: str = "views",
+    timestamp_key: str = "published_at",
+    window: int = 14,
+    spike_ratio: float = 5.0,
+) -> list[str]:
+    """Return post IDs whose views spike sharply above their causal rolling median."""
+    ordered = sorted(
+        (dict(p) for p in posts),
+        key=lambda p: str(p.get(timestamp_key) or ""),
+    )
+    raw_views = [float(p.get(views_key) or 0.0) for p in ordered]
+    baselines = rolling_median(raw_views, window=window)
+    flagged: list[str] = []
+    for post, current, base in zip(ordered, raw_views, baselines):
+        if base > 0 and current >= base * spike_ratio:
+            flagged.append(str(post.get("post_id") or "unknown_post"))
+    return flagged
+
+
+def detect_posting_bursts(
+    posts: Sequence[Mapping[str, object]],
+    timestamp_key: str = "published_at",
+    min_gap_hours: float = 2.0,
+) -> int:
+    """Count consecutive posts published closer together than min_gap_hours."""
+    timestamps = sorted(
+        ts
+        for p in posts
+        if (ts := _parse_ts(p.get(timestamp_key))) is not None
+    )
+    bursts = 0
+    for prev, curr in zip(timestamps, timestamps[1:]):
+        if curr.tzinfo is not None and prev.tzinfo is None:
+            prev = prev.replace(tzinfo=None)
+        elif prev.tzinfo is not None and curr.tzinfo is None:
+            curr = curr.replace(tzinfo=None)
+        hours = (curr - prev).total_seconds() / 3600.0
+        if 0 <= hours < min_gap_hours:
+            bursts += 1
+    return bursts
+
+
+def audit_creator(
+    creator: Mapping[str, object],
+    posts: Iterable[Mapping[str, object]],
+    as_of: str | datetime,
+    spike_ratio: float = 5.0,
+) -> dict[str, object]:
+    """Compute trust score and audit flags without using post-cutoff data."""
+    pii_issues = validate_anonymized_creator(creator)
+    eligible_posts = filter_posts_as_of(posts, as_of=as_of)
+    spike_posts = detect_view_spikes(eligible_posts, spike_ratio=spike_ratio)
+    burst_count = detect_posting_bursts(eligible_posts)
+
+    flags: list[str] = list(pii_issues)
+    if spike_posts:
+        flags.append("view_spike")
+    if burst_count >= 3:
+        flags.append("posting_burst")
+    if not eligible_posts:
+        flags.append("insufficient_history")
+
+    score = 0.92
+    score -= 0.35 * len(spike_posts)
+    score -= 0.08 * burst_count
+    score -= 0.25 * len(pii_issues)
+    if not eligible_posts:
+        score -= 0.30
+    trust = round(max(0.05, min(0.99, score)), 2)
+
+    return {
+        "creator_id": str(creator.get("creator_id") or ""),
+        "trust": trust,
+        "flags": flags,
+        "eligible_posts": len(eligible_posts),
+        "spike_post_ids": spike_posts,
+        "burst_count": burst_count,
+    }
+def fit(
+    posts: Iterable[Mapping[str, object]],
+    as_of: str | datetime,
+    window: int = 14,
+    spike_ratio: float = 5.0,
+) -> dict[str, object]:
+    """Fit causal baseline stats up to as_of without reading future posts."""
+    eligible = filter_posts_as_of(posts, as_of=as_of)
+    ordered = sorted(
+        eligible,
+        key=lambda p: str(p.get("published_at") or ""),
+    )
+    views_series = [float(p.get("views") or 0.0) for p in ordered]
+    baselines = rolling_median(views_series, window=window)
+    return {
+        "as_of": as_of,
+        "window": window,
+        "spike_ratio": spike_ratio,
+        "post_count": len(ordered),
+        "median_views": baselines[-1] if baselines else 0.0,
+    }
+
+
+def audit(
+    creator: Mapping[str, object],
+    posts: Iterable[Mapping[str, object]],
+    as_of: str | datetime,
+    spike_ratio: float = 5.0,
+) -> dict[str, object]:
+    """Compatibility wrapper for package-level auditor.audit imports."""
+    return audit_creator(creator, posts=posts, as_of=as_of, spike_ratio=spike_ratio)

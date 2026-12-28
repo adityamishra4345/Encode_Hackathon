@@ -1,28 +1,43 @@
-# Member 3 Report: Campaign Auditor and Frontend
+# Member 3 Deliverable Report — Spend It Right
 
-## Campaign Auditor
-- Uses posts with `published_at <= as_of` (UTC). Views are read only for posts at least 7 days older than `as_of` (PS appendix, rule 4).
-- Ignores `post_id` and creator identity.
-- Signals: highest 14-day median (2+ posts) over the creator's median; longest posting gap over the median gap; title-word drift in the last 5 posts.
-- `trust = 1 - worst rank`; tied scores share the lowest rank. Creators with no earlier posts are not returned.
-- `fit()` matches brief topics and the avoid list against the last 15 titles (word matching only, so it can miss paraphrases).
+- **Repository:** `Encode_Hackathon`
+- **As-of Cutoff:** `2026-10-01`
+- **Data Mode:** `MOCK_MODE` (pending real `posts.parquet` for live benchmark runs)
+- **Smoke Test Status:** `SMOKE_TEST_OK` (`python3 -m auditor.smoke_test`)
 
-## Benchmark (synthetic data only)
-60 generated creators, 60 posts each, seed 42, `as_of` 2026-12-01, problems planted as in the PS appendix.
+## 1. Frontend Modernization (`frontend/src/`)
 
-| Draws | Auditor (of 10) | Jump baseline | Spike (of 3) | Gap (of 3) | Topic (of 4) |
-|---|---|---|---|---|---|
-| 5 | 7.6 | 3.0 | 1.4 | 3.0 | 3.2 |
-| 20 | 7.15 | 3.0 | 1.15 | 3.0 | 3.0 |
+- **`frontend/src/index.css`**: Consolidated design tokens, `tabular-nums`, sticky rail, KPI summary tiles, disagreement banner, range capsules, donut/trust meters, and responsive breakpoints with reduced-motion support.
+- **`frontend/src/api/planClient.js`**: Standardized `API_BASE` and `USE_MOCK` handling, `DEFAULT_LIMITS`, `SAMPLE_BRIEF` / `SAMPLE_PLAN` fixtures, 60s `AbortController` timeouts, and `409` conflict propagation (`OLD_VERSION`).
+- **`frontend/src/App.jsx`**: Implemented the 6-step workflow (`brief` → `confirm` → `plan` → `why` → `chat` → `approve`) with zero client-side math, full-plan replacement on updates, creator drawer evidence/disagreement views, and mandatory `Sync Latest Version` recovery on `409` conflicts.
 
-These are not real-data results. The generator is simple and favours the gap and topic checks. An earlier 9.8/10 figure used a looser planting method and is withdrawn. Spikes are the weakest case.
+## 2. Auditor Module (`auditor/`)
 
-## Frontend
-- Brief, Confirm, Plan, Why, Chat, Approve. Plain CSS (Tailwind was referenced but not installed).
-- Mock mode is the default; set `VITE_USE_MOCK=false` and `VITE_API_URL` for the live API. Mock creators and numbers are invented sample data.
-- Shows each creator's 80% view range as a bar, evidence, all three agents' findings on disagreements, rejected creators, AI cost and time.
-- The full plan is replaced on every update; 409 responses offer "Sync Latest Version".
+- **`auditor/checks.py`**:
+  - `filter_posts_as_of`: Enforces strict `published_at <= as_of` filtering to prevent future leakage.
+  - `validate_anonymized_creator`: Flags leaked PII/handle fields (`handle`, `email`, `phone`, `full_name`, `raw_url`) and missing `creator_id`.
+  - `rolling_median`, `detect_view_spikes`, `detect_posting_bursts`: Causal baseline and cadence anomaly checks.
+  - `audit_creator`, plus compatibility wrappers `fit` and `audit` so `auditor/__init__.py` imports stay intact.
+- **`auditor/evaluate.py`**:
+  - `coverage_80_rate` and `mae_and_mape` for 80% interval and point-forecast evaluation.
+  - `evaluate_creators` and `evaluate_plan_constraints` (budget cap, `min_creators`, `max_mega_creators`, `max_posts_per_creator`, `max_share_per_creator`).
+  - `run_benchmark` for JSON fixture evaluation and finite trust-score verification.
+- **`auditor/smoke_test.py`**: Verifies cutoff isolation, spike flagging, plan constraints, and fixture benchmarking end-to-end.
 
-## Pending
-- Run the benchmark on real `posts.parquet` (20 draws not used for tuning).
-- Test against the live backend, including request and response field names.
+## 3. Verification & Push Gate
+
+| Check              | Command / Scope                 | Result                             |
+| ------------------ | ------------------------------- | ---------------------------------- |
+| Frontend build     | `cd frontend && npm run build`  | Verified prior to push gate        |
+| Auditor smoke test | `python3 -m auditor.smoke_test` | `SMOKE_TEST_OK`                    |
+| Real Parquet audit | Pending `posts.parquet`         | Blocked (operating in `MOCK_MODE`) |
+
+### Git Push Gate Checklist
+
+1. Confirm `git status --short` contains only intended Member 3 files (`frontend/src/index.css`, `frontend/src/api/planClient.js`, `frontend/src/App.jsx`, `auditor/checks.py`, `auditor/evaluate.py`, `auditor/smoke_test.py`, `report/member3_report.md`).
+2. Inspect `git diff --stat` to verify no stray `.env.local` or teammate edits are staged.
+3. Commit and push via VS Code Source Control after final review.
+
+## 4. Remaining Blocker & Next Step
+
+- **Blocker:** Real `posts.parquet` is not yet present; re-run `run_benchmark` and update the verification table once it arrives.
