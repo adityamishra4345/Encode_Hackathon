@@ -2,7 +2,7 @@ const API_BASE = (
   import.meta.env.VITE_API_URL || "http://localhost:8000/api/v1"
 ).replace(/\/+$/, "");
 const USE_MOCK =
-  String(import.meta.env.VITE_USE_MOCK || "").toLowerCase() === "true";
+  String(import.meta.env.VITE_USE_MOCK ?? "true").toLowerCase() !== "false";
 
 export const DEFAULT_LIMITS = {
   min_creators: 4,
@@ -28,28 +28,21 @@ export const SAMPLE_PLAN = {
   status: "draft",
   as_of: "2026-10-01",
   brief: { ...SAMPLE_BRIEF },
-  spent_inr: 460000,
-  total_expected: { low: 620000, mid: 940000, high: 1410000 },
+  spent_inr: 951000,
+  total_expected: { low: 980000, mid: 1250000, high: 1720000 },
   creators: [
-    {
-      creator_id: "c_102",
-      name: "Aarav Vlogs",
-      followers: 120000,
-      posts: 2,
-      price_per_post_inr: 40000,
-      amount_inr: 80000,
-      usual_result: 84000,
-      expected: { low: 110000, mid: 180000, high: 290000 },
-      trust: 0.91,
-      flags: [],
-      reasons: ["Recent posts beat this creator's usual result"],
-      evidence: [{ type: "post", id: "v_553", note: "Skincare routine" }],
-    },
+    { creator_id: "c_101", name: "Creator A", followers: 120000, posts: 3, price_per_post_inr: 40000, amount_inr: 120000, usual_result: 60000, expected: { low: 130000, mid: 210000, high: 330000 }, trust: 0.91, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_101", note: "Sample post" }] },
+    { creator_id: "c_102", name: "Creator B", followers: 300000, posts: 2, price_per_post_inr: 120000, amount_inr: 240000, usual_result: 110000, expected: { low: 170000, mid: 260000, high: 420000 }, trust: 0.84, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_102", note: "Sample post" }] },
+    { creator_id: "c_103", name: "Creator C", followers: 1400000, posts: 1, price_per_post_inr: 300000, amount_inr: 300000, usual_result: 420000, expected: { low: 250000, mid: 400000, high: 610000 }, trust: 0.78, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_103", note: "Sample post" }] },
+    { creator_id: "c_104", name: "Creator D", followers: 80000, posts: 3, price_per_post_inr: 40000, amount_inr: 120000, usual_result: 35000, expected: { low: 70000, mid: 120000, high: 240000 }, trust: 0.73, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_104", note: "Sample post" }] },
+    { creator_id: "c_105", name: "Creator E", followers: 30000, posts: 3, price_per_post_inr: 12000, amount_inr: 36000, usual_result: 14000, expected: { low: 28000, mid: 47000, high: 80000 }, trust: 0.88, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_105", note: "Sample post" }] },
+    { creator_id: "c_107", name: "Creator G", followers: 8000, posts: 3, price_per_post_inr: 5000, amount_inr: 15000, usual_result: 4000, expected: { low: 7000, mid: 13000, high: 26000 }, trust: 0.69, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_107", note: "Sample post" }] },
+    { creator_id: "c_108", name: "Creator H", followers: 600000, posts: 1, price_per_post_inr: 120000, amount_inr: 120000, usual_result: 190000, expected: { low: 120000, mid: 200000, high: 310000 }, trust: 0.81, flags: [], reasons: ["Sample reason: recent posts beat the usual result"], evidence: [{ type: "post", id: "sample_c_108", note: "Sample post" }] },
   ],
   rejected: [
     {
-      creator_id: "c_230",
-      name: "Spike Creator",
+      creator_id: "c_106",
+      name: "Creator F",
       reason: "Unexplained view spike",
       trust: 0.32,
       flags: ["view_spike"],
@@ -57,7 +50,7 @@ export const SAMPLE_PLAN = {
   ],
   disagreements: [
     {
-      creator_id: "c_230",
+      creator_id: "c_106",
       trend_scout: "Topic is growing",
       influencer_intel: "High expected result",
       campaign_auditor: "Low trust",
@@ -65,7 +58,7 @@ export const SAMPLE_PLAN = {
       why: "The spike makes the past numbers unreliable",
     },
   ],
-  would_change_if: ["c_230 posts normally for four more weeks"],
+  would_change_if: ["Creator F posts normally for four more weeks"],
   meta: { llm_model: "mock-planner-v1", llm_cost_inr: 0, seconds: 0.4 },
 };
 
@@ -103,51 +96,32 @@ async function request(path, { method = "GET", body, timeoutMs = 60000 } = {}) {
   }
 }
 
+let mockPlan = SAMPLE_PLAN;
+const mock = (value) => Promise.resolve(structuredClone(value));
+
 export const planClient = {
   isMock: USE_MOCK,
   apiBase: API_BASE,
-  health: () =>
-    USE_MOCK ? Promise.resolve({ status: "ok (mock)" }) : request("/health"),
+  health: () => (USE_MOCK ? mock({ status: "ok (mock)" }) : request("/health")),
   parseBrief: (text) =>
     USE_MOCK
-      ? Promise.resolve({ ...SAMPLE_BRIEF, goal: text || SAMPLE_BRIEF.goal })
+      ? mock({ ...SAMPLE_BRIEF })
       : request("/briefs/parse", { method: "POST", body: { text } }),
-  createPlan: (brief, as_of) =>
-    USE_MOCK
-      ? Promise.resolve({
-          ...SAMPLE_PLAN,
-          brief,
-          as_of,
-          version: 1,
-          status: "draft",
-        })
-      : request("/plans", { method: "POST", body: { brief, as_of } }),
+  createPlan: (brief, as_of) => {
+    if (!USE_MOCK) return request("/plans", { method: "POST", body: { brief, as_of } });
+    mockPlan = { ...SAMPLE_PLAN, as_of };
+    return mock(mockPlan);
+  },
   getPlan: (planId) =>
-    USE_MOCK
-      ? Promise.resolve(SAMPLE_PLAN)
-      : request(`/plans/${encodeURIComponent(planId)}`),
+    USE_MOCK ? mock(mockPlan) : request(`/plans/${encodeURIComponent(planId)}`),
   sendMessage: (planId, message, version) =>
     USE_MOCK
-      ? Promise.resolve({
-          reply: "Mock mode: no changes.",
-          plan_changed: false,
-          changes: [],
-          plan: SAMPLE_PLAN,
-        })
-      : request(`/plans/${encodeURIComponent(planId)}/messages`, {
-          method: "POST",
-          body: { message, version },
-        }),
-  approvePlan: (planId, version, approved_by) =>
-    USE_MOCK
-      ? Promise.resolve({
-          ...SAMPLE_PLAN,
-          version,
-          status: "approved",
-          approved_by,
-        })
-      : request(`/plans/${encodeURIComponent(planId)}/approve`, {
-          method: "POST",
-          body: { version, approved_by },
-        }),
+      ? mock({ reply: "This is sample mode, so the plan stays the same. Connect the live API to get real answers.", plan_changed: false, changes: [], plan: mockPlan })
+      : request(`/plans/${encodeURIComponent(planId)}/messages`, { method: "POST", body: { message, version } }),
+  approvePlan: (planId, version, approved_by) => {
+    if (!USE_MOCK)
+      return request(`/plans/${encodeURIComponent(planId)}/approve`, { method: "POST", body: { version, approved_by } });
+    mockPlan = { ...mockPlan, status: "approved", approved_by };
+    return mock(mockPlan);
+  },
 };

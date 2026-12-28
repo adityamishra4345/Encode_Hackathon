@@ -6,13 +6,22 @@ import numpy as np
 import pandas as pd
 
 
+VIEW_LAG_DAYS = 7
+
+
+def _utc(values):
+    return pd.to_datetime(values, errors="coerce", utc=True)
+
+
 def _filtered_posts(posts: pd.DataFrame, as_of: str) -> pd.DataFrame:
     df = posts.copy()
-    df["published_at"] = pd.to_datetime(df["published_at"], errors="coerce")
-    cutoff = pd.to_datetime(as_of)
-    df = df[df["published_at"].notna() & (df["published_at"] <= cutoff)].copy()
-    df["views"] = pd.to_numeric(df["views"], errors="coerce").fillna(0.0)
-    return df.sort_values(["creator_id", "published_at"])
+    df["published_at"] = _utc(df["published_at"])
+    cutoff = _utc(as_of)
+    df = df[df["published_at"] <= cutoff].copy()
+    # Views from a single-date snapshot are only usable after the lag (PS rule 4).
+    mature = df["published_at"] <= cutoff - pd.Timedelta(days=VIEW_LAG_DAYS)
+    df["views"] = pd.to_numeric(df["views"], errors="coerce").where(mature)
+    return df.sort_values(["creator_id", "published_at"], kind="stable")
 
 
 def _tokenize(text: str) -> set[str]:
@@ -24,16 +33,14 @@ def audit(posts: pd.DataFrame, as_of: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
 
     for creator_id, grp in df.groupby("creator_id", sort=False):
-        views = grp["views"].to_numpy(dtype=float)
-        dates = grp["published_at"].to_numpy()
-        usual = float(np.median(views[-10:])) if len(views) >= 1 else 0.0
-        denom = max(usual, 1.0)
+        seen = grp.dropna(subset=["views"]).set_index("published_at")["views"]
+        dates = grp["published_at"].dt.tz_localize(None).to_numpy()
 
         spike_score = 0.0
-        if len(grp) >= 2:
-            s = grp.set_index("published_at")["views"].sort_index()
-            rolling_med = s.rolling("14D", min_periods=1).median().to_numpy(dtype=float)
-            spike_score = float(np.max(rolling_med) / denom)
+        if len(seen) >= 2:
+            window = seen.rolling("14D", min_periods=2).median()
+            spike = window.max() / max(float(seen.median()), 1.0)
+            spike_score = 0.0 if np.isnan(spike) else float(spike)
 
         gap_score = 0.0
         if len(dates) >= 3:
@@ -64,10 +71,10 @@ def audit(posts: pd.DataFrame, as_of: str) -> list[dict[str, Any]]:
     out_df = pd.DataFrame(rows)
     n = len(out_df)
     for col in ("spike_score", "gap_score", "shift_score"):
-        out_df[f"{col}_rank"] = out_df[col].rank(method="average", ascending=True) / max(n, 1)
+        out_df[f"{col}_rank"] = out_df[col].rank(method="min", ascending=True).sub(1) / max(n, 1)
 
     results: list[dict[str, Any]] = []
-    for _, r in out_df.iterrows():
+    for _, r in out_df.sort_values("creator_id").iterrows():
         worst_risk = max(r["spike_score_rank"], r["gap_score_rank"], r["shift_score_rank"])
         trust = round(float(np.clip(1.0 - worst_risk, 0.0, 1.0)), 4)
         flags: list[str] = []

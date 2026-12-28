@@ -1,663 +1,301 @@
-import React, { useMemo, useState } from "react";
-import {
-  DEFAULT_LIMITS,
-  SAMPLE_BRIEF,
-  SAMPLE_PLAN,
-  planClient,
-} from "./api/planClient";
+import { useState } from "react";
+import { DEFAULT_LIMITS, planClient } from "./api/planClient";
 
-const SAMPLE_PROMPTS = [
-  "We sell a daily sunscreen. Reach first-time buyers aged 18 to 30. Budget 10 lakh. No medical claims.",
-  "Launch awareness for a budget gaming headset for students. Avoid violent or adult content. Budget 10 lakh.",
-  "Repeat purchase for a high-protein snack for working adults. Avoid extreme dieting claims. Budget 6 lakh.",
+const PRESETS = [
+  ["Sunscreen", "We sell a daily sunscreen. Reach first-time buyers aged 18 to 30. Topics: skincare, beauty, outdoor life. No medical claims. Budget 10 lakh."],
+  ["Gaming headset", "Launch a budget gaming headset for students. Topics: gaming, technology reviews. Avoid violent or adult content. Budget 10 lakh."],
+  ["Protein snack", "Repeat purchase for a high-protein snack for working adults. Topics: fitness, cooking, daily routines. Avoid extreme dieting. Budget 10 lakh."],
+];
+const STEPS = [["brief", "Brief"], ["confirm", "Confirm"], ["plan", "Plan"], ["why", "Why"], ["chat", "Chat"], ["approve", "Approve"]];
+const LIMITS = [
+  ["min_creators", "Fewest creators", "1"],
+  ["max_mega_creators", "Most creators with 1M+ followers", "1"],
+  ["max_posts_per_creator", "Most posts per creator", "1"],
+  ["max_share_per_creator", "Largest share for one creator (0.35 = 35%)", "0.05"],
 ];
 
-const STEPS = ["brief", "confirm", "plan", "why", "chat", "approve"];
+const RATES = [["Under 10,000", "₹5,000"], ["10,000 to 49,999", "₹12,000"], ["50,000 to 2,49,999", "₹40,000"], ["2,50,000 to 9,99,999", "₹1,20,000"], ["10,00,000 or more", "₹3,00,000"]];
 
-function formatInr(value) {
-  return `₹${Math.round(Number(value ?? 0)).toLocaleString("en-IN")}`;
-}
+const COLORS = ["#5b5fe0", "#12a594", "#f0983e", "#e5608a", "#3b9be5", "#8e6fd8", "#7cae4a"];
 
-function formatViews(value) {
-  const n = Number(value ?? 0);
-  if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`;
-  if (n >= 1000) return `${Math.round(n / 1000)}k`;
-  return String(Math.round(n));
-}
+const inr = (v) => (v == null ? "—" : `₹${Number(v).toLocaleString("en-IN")}`);
+const compact = new Intl.NumberFormat("en-IN", { notation: "compact", maximumFractionDigits: 1 });
+const views = (v) => (v == null ? "—" : compact.format(v));
+const list = (text) => text.split(",").map((s) => s.trim()).filter(Boolean);
 
-function priceBandLabel(followers) {
-  const f = Number(followers ?? 0);
-  if (f < 10000) return "Under 10k (₹5k)";
-  if (f < 50000) return "10k–49k (₹12k)";
-  if (f < 250000) return "50k–249k (₹40k)";
-  if (f < 1000000) return "250k–999k (₹1.2L)";
-  return "1M+ (₹3L)";
+function Range({ value, max }) {
+  return (
+    <span className="rail" aria-hidden="true" style={{ "--lo": value.low, "--mid": value.mid, "--hi": value.high, "--max": max }}>
+      <i /><b />
+    </span>
+  );
 }
 
 export default function App() {
   const [step, setStep] = useState("brief");
-  const [briefText, setBriefText] = useState(SAMPLE_PROMPTS[0]);
+  const [text, setText] = useState(PRESETS[0][1]);
   const [asOf, setAsOf] = useState("2026-10-01");
-  const [draftBrief, setDraftBrief] = useState(SAMPLE_BRIEF);
-  const [plan, setPlan] = useState(SAMPLE_PLAN);
-  const [selectedCreatorId, setSelectedCreatorId] = useState(
-    SAMPLE_PLAN.creators[0]?.creator_id || null,
+  const [brief, setBrief] = useState(null);
+  const [plan, setPlan] = useState(null);
+  const [picked, setPicked] = useState(null);
+  const [messages, setMessages] = useState([]);
+  const [question, setQuestion] = useState("");
+  const [changes, setChanges] = useState([]);
+  const [approver, setApprover] = useState("");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState(null);
+
+  async function run(label, task) {
+    setBusy(label);
+    setError(null);
+    try {
+      await task();
+    } catch (err) {
+      setError({ code: err.status === 409 ? "OLD_VERSION" : err.code, message: err.message });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  const parse = (e) => {
+    e.preventDefault();
+    run("Reading your brief…", async () => {
+      const parsed = await planClient.parseBrief(text);
+      setBrief({ ...parsed, limits: { ...DEFAULT_LIMITS, ...parsed.limits } });
+      setStep("confirm");
+    });
+  };
+
+  const create = (e) => {
+    e.preventDefault();
+    const cleaned = { ...brief, topics: list(String(brief.topics ?? "")), avoid: list(String(brief.avoid ?? "")) };
+    run("Building the plan. This can take up to a minute.", async () => {
+      const next = await planClient.createPlan(cleaned, asOf);
+      setPlan(next);
+      setPicked(null);
+      setMessages([]);
+      setChanges([]);
+      setStep("plan");
+    });
+  };
+
+  const sync = () => run("Getting the latest version…", async () => setPlan(await planClient.getPlan(plan.plan_id)));
+
+  const ask = (e) => {
+    e.preventDefault();
+    const message = question.trim();
+    if (!message) return;
+    run("Thinking…", async () => {
+      const res = await planClient.sendMessage(plan.plan_id, message, plan.version);
+      setMessages((m) => [...m, { me: true, text: message }, { text: res.reply }]);
+      setQuestion("");
+      if (res.plan_changed) setPlan(res.plan);
+      setChanges(res.changes ?? []);
+    });
+  };
+
+  const approve = (e) => {
+    e.preventDefault();
+    if (!approver.trim()) return;
+    run("Approving…", async () => setPlan(await planClient.approvePlan(plan.plan_id, plan.version, approver.trim())));
+  };
+
+  const creators = plan?.creators ?? [];
+  const chosen = creators.find((c) => c.creator_id === picked) ?? creators[0];
+  const top = Math.max(1, ...creators.map((c) => c.expected.high));
+  const budget = plan?.brief.budget_inr;
+  const conflict = (id) => plan.disagreements?.find((d) => d.creator_id === id);
+  const nameOf = (id) => [...creators, ...(plan.rejected ?? [])].find((c) => c.creator_id === id)?.name ?? id;
+  const approved = plan?.status === "approved";
+
+  const Conflict = ({ item }) => (
+    <div className="conflict">
+      <h3>{nameOf(item.creator_id)}: {item.decision}</h3>
+      <p>{item.why}</p>
+      <dl className="views small">
+        <dt>Trend Scout</dt><dd>{item.trend_scout}</dd>
+        <dt>Influencer Intel</dt><dd>{item.influencer_intel}</dd>
+        <dt>Campaign Auditor</dt><dd>{item.campaign_auditor}</dd>
+      </dl>
+    </div>
   );
 
-  const [messages, setMessages] = useState([]);
-  const [chatInput, setChatInput] = useState("");
-  const [lastChanges, setLastChanges] = useState([]);
-  const [approverName, setApproverName] = useState("");
-
-  const [loading, setLoading] = useState(false);
-  const [loadingLabel, setLoadingLabel] = useState("");
-  const [error, setError] = useState(null);
-  const [notice, setNotice] = useState(null);
-
-  const selectedCreator = useMemo(() => {
-    if (!plan?.creators?.length) return null;
-    return (
-      plan.creators.find((c) => c.creator_id === selectedCreatorId) ||
-      plan.creators[0]
-    );
-  }, [plan, selectedCreatorId]);
-
-  const disagreementsByCreator = useMemo(() => {
-    const map = new Map();
-    for (const d of plan?.disagreements || []) map.set(d.creator_id, d);
-    return map;
-  }, [plan]);
-
-  function clearFeedback() {
-    setError(null);
-    setNotice(null);
-  }
-
-  async function handleParseBrief(e) {
-    e?.preventDefault?.();
-    clearFeedback();
-    setLoading(true);
-    setLoadingLabel("Parsing brief...");
-    try {
-      const parsed = await planClient.parseBrief(briefText);
-      setDraftBrief({
-        ...SAMPLE_BRIEF,
-        ...parsed,
-        limits: { ...DEFAULT_LIMITS, ...(parsed?.limits || {}) },
-        topics: Array.isArray(parsed?.topics) ? parsed.topics : [],
-        avoid: Array.isArray(parsed?.avoid) ? parsed.avoid : [],
-        exclude_creator_ids: Array.isArray(parsed?.exclude_creator_ids)
-          ? parsed.exclude_creator_ids
-          : [],
-      });
-      setStep("confirm");
-      setNotice("Brief parsed.");
-    } catch (err) {
-      setError({ code: err.code || "ERROR", message: err.message });
-    } finally {
-      setLoading(false);
-      setLoadingLabel("");
-    }
-  }
-
-  async function handleCreatePlan() {
-    clearFeedback();
-    setLoading(true);
-    setLoadingLabel("Building spending plan (up to 60s)...");
-    try {
-      const created = await planClient.createPlan(draftBrief, asOf);
-      setPlan(created);
-      setSelectedCreatorId(created?.creators?.[0]?.creator_id || null);
-      setLastChanges([]);
-      setStep("plan");
-      setNotice(`Plan ${created.plan_id} v${created.version} ready.`);
-    } catch (err) {
-      setError({ code: err.code || "ERROR", message: err.message });
-    } finally {
-      setLoading(false);
-      setLoadingLabel("");
-    }
-  }
-
-  async function handleRefreshLatestPlan() {
-    if (!plan?.plan_id) return;
-    clearFeedback();
-    setLoading(true);
-    setLoadingLabel("Syncing latest plan version...");
-    try {
-      const latest = await planClient.getPlan(plan.plan_id);
-      setPlan(latest);
-      setNotice(`Synced to v${latest.version}.`);
-    } catch (err) {
-      setError({ code: err.code || "ERROR", message: err.message });
-    } finally {
-      setLoading(false);
-      setLoadingLabel("");
-    }
-  }
-
-  async function handleSendChat(e) {
-    e.preventDefault();
-    const text = chatInput.trim();
-    if (!text || !plan?.plan_id) return;
-    clearFeedback();
-    setLoading(true);
-    setLoadingLabel("Asking co-pilot...");
-    try {
-      const res = await planClient.sendMessage(
-        plan.plan_id,
-        text,
-        plan.version,
-      );
-      setMessages((prev) => [
-        ...prev,
-        { role: "manager", text },
-        { role: "copilot", text: res.reply },
-      ]);
-      setChatInput("");
-      if (res.plan_changed && res.plan) {
-        setPlan(res.plan);
-        setLastChanges(res.changes || []);
-        setNotice(`Plan updated to v${res.plan.version}.`);
-      }
-    } catch (err) {
-      setError({
-        code: err.code || (err.status === 409 ? "OLD_VERSION" : "ERROR"),
-        message: err.message,
-      });
-    } finally {
-      setLoading(false);
-      setLoadingLabel("");
-    }
-  }
-
-  async function handleApprove(e) {
-    e.preventDefault();
-    if (!approverName.trim() || !plan?.plan_id) return;
-    clearFeedback();
-    setLoading(true);
-    setLoadingLabel("Approving plan...");
-    try {
-      const approved = await planClient.approvePlan(
-        plan.plan_id,
-        plan.version,
-        approverName.trim(),
-      );
-      setPlan(approved);
-      setNotice(`Approved v${approved.version} by ${approverName.trim()}.`);
-    } catch (err) {
-      setError({
-        code: err.code || (err.status === 409 ? "OLD_VERSION" : "ERROR"),
-        message: err.message,
-      });
-    } finally {
-      setLoading(false);
-      setLoadingLabel("");
-    }
-  }
-
-  const budget = plan?.brief?.budget_inr || draftBrief.budget_inr || 1;
-  const maxShare =
-    plan?.brief?.limits?.max_share_per_creator ??
-    DEFAULT_LIMITS.max_share_per_creator;
-
   return (
-    <div className="sir-shell p-4 md:p-6">
-      <div className="mx-auto max-w-6xl space-y-4">
-        <header className="sir-card flex flex-wrap items-center justify-between gap-3 p-4">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-lg font-semibold">Spend It Right</h1>
-              <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-teal-300">
-                {planClient.isMock ? "MOCK MODE" : "LIVE API"}
-              </span>
-              <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-300 sir-tabular">
-                v{plan?.version ?? 1} · {plan?.status || "draft"}
-              </span>
-            </div>
-            <p className="sir-muted text-xs">
-              Plan {plan?.plan_id || "—"} · as_of {plan?.as_of || asOf}
-            </p>
-          </div>
+    <>
+      <header className="top">
+        <h1 className="brand" style={{ fontSize: 15 }}>Spend It Right</h1>
+        <span className="tag">{planClient.isMock ? "Mock mode · sample data" : "Live API"}</span>
+        {plan && <span className={`tag ${approved ? "ok" : ""}`}>v{plan.version} · {plan.status}</span>}
+  <nav className="steps" aria-label="Plan steps">
+          {STEPS.map(([id, label], i) => (
+            <button key={id} aria-current={step === id ? "step" : undefined} disabled={(i === 1 && !brief) || (i > 1 && !plan)} onClick={() => setStep(id)}>{label}</button>
+          ))}
+        </nav>
+        <span className="meta">{plan ? `${plan.plan_id} · as of ${plan.as_of}` : `as of ${asOf}`}</span>
+      </header>
 
-          <nav className="flex flex-wrap gap-1.5">
-            {STEPS.map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setStep(s)}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium capitalize ${
-                  step === s
-                    ? "bg-indigo-500 text-white"
-                    : "bg-slate-800 text-slate-300"
-                }`}
-              >
-                {s}
-              </button>
-            ))}
-          </nav>
-        </header>
-
-        {loading && (
-          <div className="sir-card p-3 text-sm text-indigo-200">
-            {loadingLabel}
-          </div>
-        )}
-
+      <main>
+        {busy && <div className="banner" role="status">{busy}</div>}
         {error && (
-          <div className="sir-card flex flex-wrap items-center justify-between gap-2 border-rose-500/50 p-3 text-sm text-rose-200">
-            <div>
-              <strong className="mr-2 uppercase">{error.code}</strong>
-              <span>{error.message}</span>
-            </div>
-            {error.code === "OLD_VERSION" && (
-              <button
-                type="button"
-                onClick={handleRefreshLatestPlan}
-                className="rounded bg-rose-500 px-2.5 py-1 text-xs text-white"
-              >
-                Sync Latest Version
-              </button>
-            )}
-          </div>
-        )}
-
-        {notice && (
-          <div className="sir-card border-teal-500/40 p-3 text-xs text-teal-200">
-            {notice}
+          <div className="banner bad row between" role="alert">
+            <span>{error.code === "OLD_VERSION" ? "This plan changed since you opened it. Get the latest version, then try again." : error.message}</span>
+            {error.code === "OLD_VERSION" && <button className="btn" onClick={sync}>Sync Latest Version</button>}
           </div>
         )}
 
         {step === "brief" && (
-          <form onSubmit={handleParseBrief} className="sir-card space-y-4 p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-semibold">1. Brief</h2>
-              <label className="text-xs sir-muted">
-                as_of
-                <input
-                  type="date"
-                  value={asOf}
-                  onChange={(e) => setAsOf(e.target.value)}
-                  className="ml-2 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100"
-                />
-              </label>
+          <div className="split">
+          <form className="panel stack hero" onSubmit={parse}>
+            <h2>What are you promoting?</h2>
+            <p className="muted">Say who it is for, the budget and anything to avoid.</p>
+            <textarea rows={5} required aria-label="Campaign brief" value={text} onChange={(e) => setText(e.target.value)} />
+            <div className="row">
+              {PRESETS.map(([name, sample]) => <button type="button" className="btn" key={name} onClick={() => setText(sample)}>{name}</button>)}
             </div>
-            <textarea
-              rows={4}
-              value={briefText}
-              onChange={(e) => setBriefText(e.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm text-slate-100"
-            />
-            <div className="flex flex-wrap gap-2">
-              {SAMPLE_PROMPTS.map((sample) => (
-                <button
-                  key={sample}
-                  type="button"
-                  onClick={() => setBriefText(sample)}
-                  className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300"
-                >
-                  {sample.slice(0, 52)}…
-                </button>
+            <div className="row between">
+              <label>Plan date<input type="date" required value={asOf} onChange={(e) => setAsOf(e.target.value)} /></label>
+              <button className="btn primary" disabled={!!busy}>Read brief</button>
+            </div>
+          </form>
+          <aside className="panel stack">
+            <h3>Price per post</h3>
+            <dl className="rates">{RATES.map(([band, price]) => <div key={band}><dt>{band} followers</dt><dd>{price}</dd></div>)}</dl>
+            <h3>Every plan follows these limits</h3>
+            <ul className="muted small"><li>At least four creators</li><li>No more than two with 10 lakh or more followers</li><li>No more than three posts from one creator</li><li>No more than 35% of the budget on one creator</li></ul>
+          </aside>
+          </div>
+        )}
+
+        {step === "confirm" && brief && (
+          <form className="narrow stack" onSubmit={create}>
+            <h2>Check the brief and limits</h2>
+            <div className="fields">
+              {[["brand", "Brand"], ["goal", "Goal"], ["topics", "Topics, separated by commas"], ["avoid", "Avoid, separated by commas"]].map(([key, label]) => (
+                <label key={key}>{label}<input value={brief[key] ?? ""} onChange={(e) => setBrief({ ...brief, [key]: e.target.value })} /></label>
+              ))}
+              <label>Budget in rupees<input type="number" min="1" required value={brief.budget_inr ?? ""} onChange={(e) => setBrief({ ...brief, budget_inr: Number(e.target.value) })} /></label>
+              {LIMITS.map(([key, label, inc]) => (
+                <label key={key}>{label}<input type="number" min="0" step={inc} required value={brief.limits[key]} onChange={(e) => setBrief({ ...brief, limits: { ...brief.limits, [key]: Number(e.target.value) } })} /></label>
               ))}
             </div>
-            <button
-              type="submit"
-              disabled={loading}
-              className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white"
-            >
-              Parse Brief
-            </button>
+            <div className="row"><button className="btn primary" disabled={!!busy}>Create plan</button></div>
           </form>
         )}
 
-        {step === "confirm" && (
-          <section className="sir-card space-y-4 p-5">
-            <h2 className="text-base font-semibold">
-              2. Confirm Brief & Limits
-            </h2>
-            <div className="grid gap-3 md:grid-cols-2">
-              <label className="space-y-1 text-xs sir-muted">
-                Brand
-                <input
-                  value={draftBrief.brand || ""}
-                  onChange={(e) =>
-                    setDraftBrief({ ...draftBrief, brand: e.target.value })
-                  }
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                />
-              </label>
-              <label className="space-y-1 text-xs sir-muted">
-                Budget (INR)
-                <input
-                  type="number"
-                  value={draftBrief.budget_inr ?? 1000000}
-                  onChange={(e) =>
-                    setDraftBrief({
-                      ...draftBrief,
-                      budget_inr: Number(e.target.value) || 0,
-                    })
-                  }
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 sir-tabular"
-                />
-              </label>
-              <label className="space-y-1 text-xs sir-muted">
-                Topics
-                <input
-                  value={(draftBrief.topics || []).join(", ")}
-                  onChange={(e) =>
-                    setDraftBrief({
-                      ...draftBrief,
-                      topics: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                />
-              </label>
-              <label className="space-y-1 text-xs sir-muted">
-                Avoid
-                <input
-                  value={(draftBrief.avoid || []).join(", ")}
-                  onChange={(e) =>
-                    setDraftBrief({
-                      ...draftBrief,
-                      avoid: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
-                  className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                />
-              </label>
-            </div>
-            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-              {[
-                ["min_creators", "Min Creators"],
-                ["max_mega_creators", "Max 1M+ Creators"],
-                ["max_posts_per_creator", "Max Posts / Creator"],
-                ["max_share_per_creator", "Max Share / Creator"],
-              ].map(([key, label]) => (
-                <label key={key} className="space-y-1 text-xs sir-muted">
-                  {label}
-                  <input
-                    type="number"
-                    step={key === "max_share_per_creator" ? "0.05" : "1"}
-                    value={draftBrief.limits?.[key] ?? DEFAULT_LIMITS[key]}
-                    onChange={(e) =>
-                      setDraftBrief({
-                        ...draftBrief,
-                        limits: {
-                          ...draftBrief.limits,
-                          [key]: Number(e.target.value),
-                        },
-                      })
-                    }
-                    className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 sir-tabular"
-                  />
-                </label>
-              ))}
-            </div>
-            <div className="flex gap-2">
-              <button
-                type="button"
-                onClick={handleCreatePlan}
-                disabled={loading}
-                className="rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white"
-              >
-                Generate Plan
-              </button>
-              <button
-                type="button"
-                onClick={() => setStep("brief")}
-                className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300"
-              >
-                Back
-              </button>
-            </div>
-          </section>
-        )}
-
-        {step === "plan" && (
-          <section className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-              <div className="sir-card p-3.5">
-                <div className="sir-muted text-xs">Spent</div>
-                <div className="mt-1 text-base font-semibold sir-tabular">
-                  {formatInr(plan?.spent_inr)}
-                </div>
-                <div className="sir-muted text-[11px] sir-tabular">
-                  of {formatInr(budget)}
-                </div>
+        {step === "plan" && plan && (
+          <>
+            <section className="summary">
+              <div className="lead"><span className="muted">Expected views</span><strong>{views(plan.total_expected.mid)}</strong><span className="muted small">8 in 10 chance: {views(plan.total_expected.low)} to {views(plan.total_expected.high)}</span></div>
+              <div><span className="muted">Planned spend</span><strong>{inr(plan.spent_inr)}</strong><span className="muted small">of {inr(budget)}</span><div className="meter" style={{ "--v": plan.spent_inr, "--max": budget }}><i /></div></div>
+              <div><span className="muted">Creators backed</span><strong>{creators.length}</strong><span className="muted small">at least {plan.brief.limits.min_creators} required</span></div>
+              <div><span className="muted">AI cost for this plan</span><strong>{inr(plan.meta?.llm_cost_inr)}</strong><span className="muted small">ready in {plan.meta?.seconds ?? "—"} seconds</span></div>
+            </section>
+            {plan.disagreements?.map((d) => (
+              <section className="verdict" key={d.creator_id}>
+                <div className="call"><span>Agents disagreed</span><strong>{nameOf(d.creator_id)} {d.decision}</strong><p>{d.why}</p></div>
+                {[["Trend Scout", d.trend_scout], ["Influencer Intel", d.influencer_intel], ["Campaign Auditor", d.campaign_auditor]].map(([agent, finding]) => (
+                  <div key={agent}><span className="muted small">{agent}</span><p>{finding}</p></div>
+                ))}
+              </section>
+            ))}
+            {chosen && <div className="grid">
+            <section className="panel chart">
+              <div className="row between"><div><h3>Expected views by creator</h3><p className="muted small">Each capsule is the 8 in 10 range. The dot is the middle estimate. Select one to see why.</p></div><span className="tag">Top of chart: {views(top)}</span></div>
+              <div className="cols">
+                {creators.map((c, i) => (
+                  <button key={c.creator_id} className="col" aria-pressed={c === chosen} onClick={() => setPicked(c.creator_id)} style={{ "--lo": c.expected.low, "--mid": c.expected.mid, "--hi": c.expected.high, "--max": top, "--i": i }}>
+                    <span className="plot"><em>{views(c.expected.mid)}</em><i /><b /></span>
+                    <strong>{c.name}</strong><span className="muted small">{inr(c.amount_inr)}</span>
+                  </button>
+                ))}
               </div>
-              <div className="sir-card p-3.5">
-                <div className="sir-muted text-xs">Expected Views</div>
-                <div className="mt-1 text-base font-semibold sir-tabular">
-                  {formatViews(plan?.total_expected?.mid)}
-                </div>
-                <div className="sir-muted text-[11px] sir-tabular">
-                  Likely between {formatViews(plan?.total_expected?.low)} and{" "}
-                  {formatViews(plan?.total_expected?.high)}
-                </div>
+            </section>
+            <section className="panel stack">
+              <h3>Budget split</h3>
+              <div className="donut">
+                <svg viewBox="0 0 42 42" role="img" aria-label="Share of planned spend by creator">
+                  {creators.map((c, i) => <circle key={c.creator_id} r="15.9155" cx="21" cy="21" pathLength={plan.spent_inr} stroke={COLORS[i % COLORS.length]} className={c === chosen ? "on" : ""} strokeDasharray={`${c.amount_inr} ${plan.spent_inr}`} strokeDashoffset={-creators.slice(0, i).reduce((t, x) => t + x.amount_inr, 0)} onClick={() => setPicked(c.creator_id)} />)}
+                </svg>
+                <div><strong>{inr(chosen.amount_inr)}</strong><span className="muted small">{chosen.name}</span></div>
               </div>
-              <div className="sir-card p-3.5">
-                <div className="sir-muted text-xs">Creators</div>
-                <div className="mt-1 text-base font-semibold sir-tabular">
-                  {plan?.creators?.length || 0}
+              <div className="legend">{creators.map((c, i) => <button key={c.creator_id} onClick={() => setPicked(c.creator_id)}><i style={{ background: COLORS[i % COLORS.length] }} />{c.name}</button>)}</div>
+              <h3>Trust by creator</h3>
+              <div>{creators.map((c, i) => <div className="trust small" key={c.creator_id}><span>{c.name}</span><div className="meter" style={{ "--v": c.trust, "--max": 1 }}><i style={{ background: COLORS[i % COLORS.length] }} /></div><b>{c.trust}</b></div>)}</div>
+            </section>
+            </div>}
+            {!chosen ? <p className="muted">No creator fits these limits. Change the brief or limits and create the plan again.</p> : (
+              <div className="split">
+                <div className="table">
+                  <div className="creator axis small muted" aria-hidden="true"><span>Creator</span><span className="range scale"><span>0</span><span>{views(top)} views</span></span><span className="right">Amount</span></div>
+                  {creators.map((c) => (
+                    <button key={c.creator_id} style={{ "--i": creators.indexOf(c) }} className="creator" aria-pressed={c === chosen} onClick={() => setPicked(c.creator_id)}>
+                      <span className="who"><i className="avatar">{c.name.split(" ").map((w) => w[0]).join("").slice(0, 2)}</i><span><strong>{c.name}</strong><br /><span className="muted small">{views(c.followers)} followers{conflict(c.creator_id) && " · agents disagreed"}</span></span></span>
+                      <span className="range"><Range value={c.expected} max={top} /><span className="muted small">{views(c.expected.low)} to {views(c.expected.high)} views</span></span>
+                      <span className="right"><strong>{inr(c.amount_inr)}</strong><br /><span className="muted small">{c.posts} × {inr(c.price_per_post_inr)}</span></span>
+                    </button>
+                  ))}
+                  <p className="muted small" style={{ marginTop: 12 }}>The bar shows where views should land 8 times out of 10. The white mark is the middle estimate. A longer bar means more risk. Past posts suggest what may work; they do not prove it.</p>
                 </div>
-                <div className="sir-muted text-[11px]">Min 4 required</div>
-              </div>
-              <div className="sir-card p-3.5">
-                <div className="sir-muted text-xs">LLM Cost / Speed</div>
-                <div className="mt-1 text-base font-semibold sir-tabular">
-                  {formatInr(plan?.meta?.llm_cost_inr)}
-                </div>
-                <div className="sir-muted text-[11px] sir-tabular">
-                  {plan?.meta?.seconds ?? "—"}s
-                </div>
-              </div>
-            </div>
-
-            {!plan?.creators?.length ? (
-              <div className="sir-card p-6 text-center text-sm sir-muted">
-                No creators returned.
-              </div>
-            ) : (
-              <div className="grid gap-4 lg:grid-cols-3">
-                <div className="space-y-2.5 lg:col-span-2">
-                  {plan.creators.map((c, idx) => {
-                    const share = budget > 0 ? c.amount_inr / budget : 0;
-                    const active = selectedCreator?.creator_id === c.creator_id;
-                    return (
-                      <button
-                        key={c.creator_id}
-                        type="button"
-                        onClick={() => setSelectedCreatorId(c.creator_id)}
-                        className={`sir-card block w-full p-4 text-left ${active ? "border-indigo-400" : ""}`}
-                      >
-                        <div className="flex justify-between gap-2">
-                          <div>
-                            <span className="mr-2 rounded bg-slate-800 px-2 py-0.5 text-xs text-indigo-300 sir-tabular">
-                              #{idx + 1}
-                            </span>
-                            <strong className="text-sm">{c.name}</strong>
-                            <span className="sir-muted ml-2 text-xs">
-                              {priceBandLabel(c.followers)}
-                            </span>
-                          </div>
-                          <div className="text-right sir-tabular">
-                            <div className="text-sm font-semibold">
-                              {formatInr(c.amount_inr)}
-                            </div>
-                            <div className="sir-muted text-[11px]">
-                              {c.posts} posts
-                            </div>
-                          </div>
-                        </div>
-                        <div className="mt-2 flex flex-wrap gap-3 text-xs sir-tabular">
-                          <span>
-                            Likely between{" "}
-                            <strong>{formatViews(c.expected?.low)}</strong> and{" "}
-                            <strong>{formatViews(c.expected?.high)}</strong>
-                          </span>
-                          <span>
-                            Trust: {Math.round((c.trust ?? 0) * 100)}%
-                          </span>
-                          <span
-                            className={
-                              share > maxShare
-                                ? "text-rose-300"
-                                : "text-teal-300"
-                            }
-                          >
-                            {(share * 100).toFixed(1)}% share
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {selectedCreator && (
-                  <aside className="sir-card space-y-3 p-4">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <h3 className="text-sm font-semibold">
-                          {selectedCreator.name}
-                        </h3>
-                        <p className="sir-muted text-xs">
-                          Usual: {formatViews(selectedCreator.usual_result)}
-                        </p>
-                      </div>
-                      <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-teal-300 sir-tabular">
-                        Trust {(selectedCreator.trust ?? 0).toFixed(2)}
-                      </span>
-                    </div>
-                    <div className="space-y-1 text-xs">
-                      {(selectedCreator.reasons || []).map((r) => (
-                        <div key={r} className="sir-muted">
-                          · {r}
-                        </div>
-                      ))}
-                    </div>
-                    {disagreementsByCreator.get(selectedCreator.creator_id) && (
-                      <div className="rounded border border-amber-500/40 bg-amber-950/30 p-2.5 text-xs text-amber-200">
-                        {
-                          disagreementsByCreator.get(selectedCreator.creator_id)
-                            .why
-                        }
-                      </div>
-                    )}
-                  </aside>
-                )}
+                <aside className="panel drawer stack" aria-live="polite">
+                  <div className="row between" style={{ flexWrap: "nowrap" }}><div><h3>{chosen.name}</h3><p className="muted small">Usually gets {views(chosen.usual_result)} views · trust score out of 1</p></div><span className="ring" style={{ "--t": chosen.trust }}><b>{chosen.trust}</b></span></div>
+                  <div><h3>Why this creator</h3><ul>{chosen.reasons?.map((r) => <li key={r}>{r}</li>)}</ul></div>
+                  <div><h3>Evidence</h3><ul className="muted small">{chosen.evidence?.map((e) => <li key={e.id}>{e.note} ({e.id})</li>)}</ul></div>
+                  {conflict(chosen.creator_id) && <Conflict item={conflict(chosen.creator_id)} />}
+                </aside>
               </div>
             )}
-          </section>
+          </>
         )}
 
-        {step === "why" && (
-          <section className="grid gap-4 md:grid-cols-2">
-            <div className="sir-card space-y-2.5 p-4">
-              <h2 className="text-sm font-semibold">Rejected</h2>
-              {(plan?.rejected || []).map((r) => (
-                <div
-                  key={r.creator_id}
-                  className="rounded border border-slate-800 bg-[#0b0f1d] p-3 text-xs"
-                >
-                  <div className="flex justify-between">
-                    <strong>{r.name}</strong>
-                    <span className="text-rose-300 sir-tabular">
-                      trust {r.trust}
-                    </span>
-                  </div>
-                  <p className="sir-muted mt-1">{r.reason}</p>
+        {step === "why" && plan && (
+          <div className="narrow stack">
+            <h2>Left out, and why</h2>
+            <div>
+              {plan.rejected?.map((r) => (
+                <div className="reject" key={r.creator_id}>
+                  <div className="row between"><h3>{r.name}</h3><span className="bad-text small">trust {r.trust} out of 1</span></div>
+                  <p className="muted">{r.reason}</p>
                 </div>
               ))}
+              {!plan.rejected?.length && <p className="muted">No rejected creators were returned.</p>}
             </div>
-            <div className="sir-card space-y-3 p-4">
-              <h2 className="text-sm font-semibold">
-                Disagreements & What Would Change
-              </h2>
-              {(plan?.disagreements || []).map((d) => (
-                <div
-                  key={d.creator_id}
-                  className="rounded border border-slate-800 bg-[#0b0f1d] p-3 text-xs"
-                >
-                  <div className="text-indigo-300">
-                    {d.creator_id} · {d.decision}
-                  </div>
-                  <div className="mt-1">{d.why}</div>
-                </div>
-              ))}
-              {(plan?.would_change_if || []).map((item) => (
-                <div key={item} className="sir-muted text-xs">
-                  · {item}
-                </div>
-              ))}
-            </div>
-          </section>
+            <h2>Where the agents disagreed</h2>
+            {plan.disagreements?.map((d) => <Conflict key={d.creator_id} item={d} />)}
+            {!plan.disagreements?.length && <p className="muted">The agents agreed on this plan.</p>}
+            <h2>What would change the plan</h2>
+            <ul>{plan.would_change_if?.map((w) => <li key={w}>{w}</li>)}</ul>
+          </div>
         )}
 
-        {step === "chat" && (
-          <section className="sir-card space-y-3 p-5">
-            <h2 className="text-base font-semibold">Chat (v{plan?.version})</h2>
-            {lastChanges.length > 0 && (
-              <div className="rounded border border-teal-500/40 bg-teal-950/30 p-2.5 text-xs text-teal-200">
-                Changes: {lastChanges.join(" · ")}
-              </div>
-            )}
-            <div className="max-h-72 space-y-2 overflow-y-auto rounded border border-slate-800 bg-[#0b0f1d] p-3">
-              {messages.map((m, i) => (
-                <div key={i} className="rounded bg-slate-900 p-2.5 text-xs">
-                  <strong className="mr-1.5 uppercase">{m.role}:</strong>
-                  <span>{m.text}</span>
-                </div>
-              ))}
+        {step === "chat" && plan && (
+          <div className="narrow stack">
+            <h2>Ask about this plan</h2>
+            {changes.length > 0 && <div className="banner good">{changes.map((c) => <div key={String(c)}>{String(c)}</div>)}</div>}
+            {messages.map((m, i) => <div key={i} className={`msg ${m.me ? "me" : ""}`}>{m.text}</div>)}
+            <div className="row">
+              {["Why not Creator F?", "Cut the budget to ₹6,00,000"].map((q) => <button className="btn" key={q} onClick={() => setQuestion(q)}>{q}</button>)}
             </div>
-            <form onSubmit={handleSendChat} className="flex gap-2">
-              <input
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Why not Spike Creator? / Cut budget to 6 lakh"
-                className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-              />
-              <button
-                type="submit"
-                disabled={loading}
-                className="rounded-lg bg-indigo-500 px-4 py-2 text-sm text-white"
-              >
-                Send
-              </button>
+            <form className="row" style={{ flexWrap: "nowrap" }} onSubmit={ask}>
+              <input aria-label="Your question" placeholder="Ask a question or request a change" value={question} onChange={(e) => setQuestion(e.target.value)} />
+              <button className="btn primary" disabled={!!busy}>Send</button>
             </form>
-          </section>
+          </div>
         )}
 
-        {step === "approve" && (
-          <form onSubmit={handleApprove} className="sir-card space-y-4 p-5">
-            <h2 className="text-base font-semibold">Approve Plan</h2>
-            <p className="sir-muted text-xs">
-              v{plan?.version} · {formatInr(plan?.spent_inr)} · Status:{" "}
-              {plan?.status}
-            </p>
-            <input
-              required
-              value={approverName}
-              onChange={(e) => setApproverName(e.target.value)}
-              placeholder="Approver name"
-              className="max-w-sm w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-            />
-            <button
-              type="submit"
-              disabled={loading || plan?.status === "approved"}
-              className="rounded-lg bg-teal-500 px-4 py-2 text-sm font-medium text-slate-950 disabled:opacity-50"
-            >
-              {plan?.status === "approved" ? "Approved" : "Approve Plan"}
-            </button>
+        {step === "approve" && plan && (
+          <form className="narrow panel stack" onSubmit={approve}>
+            <h2>{approved ? "Plan approved" : "Approve this plan"}</h2>
+            <p>{inr(plan.spent_inr)} across {creators.length} creators, version {plan.version}.</p>
+            {approved ? <div className="banner good">Approved by {plan.approved_by}.</div> : (
+              <>
+                <p className="muted">No money is spent until a person approves.</p>
+                <label>Your name<input required value={approver} onChange={(e) => setApprover(e.target.value)} /></label>
+                <div className="row"><button className="btn approve" disabled={!!busy}>Approve plan</button></div>
+              </>
+            )}
           </form>
         )}
-      </div>
-    </div>
+      </main>
+    </>
   );
 }
