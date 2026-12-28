@@ -1,8 +1,12 @@
-import loadHighs, { type Highs } from "highs";
+import { createRequire } from "node:module";
+import type { Highs } from "highs";
 import type { AppConfig } from "../core/config.js";
 import type { EligibleCreator } from "../core/eligibility.js";
 import type { Brief } from "../core/schemas.js";
 import type { CreatorValues } from "./values.js";
+
+const require = createRequire(import.meta.url);
+const loadHighs = require("highs") as () => Promise<Highs>;
 
 export class InfeasiblePlanError extends Error {
   constructor(message = "No valid spending plan satisfies the given budget and limits.") {
