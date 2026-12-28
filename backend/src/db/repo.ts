@@ -124,4 +124,63 @@ export class PlanRepository {
       )
       .run(cacheKey, agent, JSON.stringify(output));
   }
+
+  getLlmCache<T>(cacheKey: string): T | null {
+    const row = this.db
+      .prepare(`SELECT response_json FROM llm_cache WHERE cache_key = ?`)
+      .get(cacheKey) as { response_json: string } | undefined;
+    return row ? (JSON.parse(row.response_json) as T) : null;
+  }
+
+  setLlmCache(cacheKey: string, purpose: string, response: unknown): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO llm_cache (cache_key, purpose, response_json)
+         VALUES (?, ?, ?)`
+      )
+      .run(cacheKey, purpose, JSON.stringify(response));
+  }
+
+  logLlmCall(entry: {
+    plan_id: string | null;
+    purpose: string;
+    tokens_in: number;
+    tokens_out: number;
+    cost_inr: number;
+    seconds: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO llm_calls (
+          plan_id, purpose, tokens_in, tokens_out, cost_inr, seconds, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        entry.plan_id,
+        entry.purpose,
+        entry.tokens_in,
+        entry.tokens_out,
+        entry.cost_inr,
+        entry.seconds,
+        new Date().toISOString()
+      );
+  }
+
+  saveLlmDecisions(
+    planId: string,
+    version: number,
+    decisions: Array<{ creator_id: string; decision: string; why: string }>
+  ): void {
+    if (decisions.length === 0) return;
+    const stmt = this.db.prepare(
+      `INSERT INTO llm_decisions (plan_id, version, creator_id, decision, why)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+    const tx = this.db.transaction(() => {
+      for (const d of decisions) {
+        stmt.run(planId, version, d.creator_id, d.decision, d.why);
+      }
+    });
+    tx();
+  }
 }

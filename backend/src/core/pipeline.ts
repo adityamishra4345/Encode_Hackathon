@@ -18,8 +18,9 @@ import {
 } from "./schemas.js";
 import { snapshot } from "./snapshot.js";
 import { computeAllCreatorValues } from "../planner/values.js";
-import { solveMainPlan } from "../planner/solver.js";
+import { solveWithRules } from "../planner/rules.js";
 import { simulatePlan } from "../planner/simulate.js";
+import type { LlmClient } from "../llm/groq.js";
 import type { PlanRepository } from "../db/repo.js";
 
 export function assertPlanLimits(plan: Plan, config: AppConfig): void {
@@ -71,6 +72,8 @@ export function assertPlanLimits(plan: Plan, config: AppConfig): void {
 export async function buildPlan(params: {
   planId?: string | undefined;
   version?: number | undefined;
+  llm?: LlmClient | undefined;
+  hasInfluencerIntel?: boolean | undefined;
   brief: Brief;
   asOf: string;
   predictions: PredictionRow[];
@@ -107,29 +110,26 @@ export async function buildPlan(params: {
     overrideMWithUsual: params.overrideMWithUsual,
   });
 
-  // Section 4: a creator with no audit row gets trust = null and a cap of 1 post
   const auditByCreator = new Map<string, AuditRow>();
   if (params.audit) {
     for (const a of params.audit) auditByCreator.set(a.creator_id, a);
   }
 
-  const caps = new Map<string, number>();
-  for (const item of eligible) {
-    const cid = item.creator.creator_id;
-    if (params.audit !== null && !auditByCreator.has(cid)) {
-      caps.set(cid, 1);
-    } else {
-      caps.set(cid, brief.limits.max_posts_per_creator);
-    }
-  }
-
-  const solved = await solveMainPlan({
+  const rulesRes = await solveWithRules({
     pool: eligible,
     values,
+    snapshotPosts: params.snapshotPosts,
     brief,
+    forecasts: params.trends,
+    topicMap: params.topics,
+    audit: params.audit,
     config,
-    caps,
+    llm: params.llm,
+    hasInfluencerIntel: params.hasInfluencerIntel ?? !params.overrideMWithUsual,
+    planId: params.planId,
   });
+
+  const solved = rulesRes.solved;
 
   const sim = simulatePlan({
     postsByCreator: solved.postsByCreator,
@@ -161,7 +161,7 @@ export async function buildPlan(params: {
       trust: auditRow ? auditRow.trust : null,
       flags: auditRow ? auditRow.flags : [],
       reasons: ["Good expected views for the price"], // Expanded in Phase 6
-      evidence: [],                                   // Expanded in Phase 6
+      evidence: [], // Expanded in Phase 6
     };
   });
 
@@ -200,11 +200,11 @@ export async function buildPlan(params: {
     total_expected: sim.totalExpected,
     creators: creatorsOut,
     rejected,
-    disagreements: [],    // Expanded in Phase 4
-    would_change_if: [],  // Expanded in Phase 6
+    disagreements: rulesRes.disagreements,
+    would_change_if: [], // Expanded in Phase 6
     meta: {
-      llm_model: config.llm.model,
-      llm_cost_inr: 0,
+      llm_model: params.llm?.model ?? config.llm.model,
+      llm_cost_inr: Number(rulesRes.llmCostInr.toFixed(6)),
       seconds,
     },
   });
@@ -223,6 +223,7 @@ export async function runPlan(options: {
   useStubs: boolean;
   bridgeUrl: string;
   repo?: PlanRepository | undefined;
+  llm?: LlmClient | undefined;
   agentsOn?: Partial<AgentsOnFlags> | undefined;
   planId?: string | undefined;
   version?: number | undefined;
@@ -246,6 +247,7 @@ export async function runPlan(options: {
   const plan = await buildPlan({
     planId: options.planId,
     version: options.version,
+    llm: options.llm,
     brief: options.brief,
     asOf: options.asOf,
     predictions: outputs.predictions,

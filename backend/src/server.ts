@@ -19,6 +19,7 @@ import {
   PlanRepository,
   VersionConflictError,
 } from "./db/repo.js";
+import { LlmClient } from "./llm/groq.js";
 import { getHighs, InfeasiblePlanError } from "./planner/solver.js";
 import { generateFakeData } from "./stubs/fakeData.js";
 
@@ -26,6 +27,7 @@ export interface AppContext {
   config: AppConfig;
   configHash: string;
   repo: PlanRepository;
+  llm?: LlmClient | undefined;
   creators: CreatorRecord[];
   posts: PostRecord[];
   singleCollectionDate: boolean;
@@ -87,6 +89,7 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
       useStubs: ctx.useStubs,
       bridgeUrl: ctx.bridgeUrl,
       repo: ctx.repo,
+      llm: ctx.llm,
     });
 
     ctx.repo.savePlanVersion({
@@ -94,6 +97,16 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
       dataHash,
       configHash: ctx.configHash,
     });
+
+    ctx.repo.saveLlmDecisions(
+      plan.plan_id,
+      plan.version,
+      plan.disagreements.map((d) => ({
+        creator_id: d.creator_id,
+        decision: d.decision,
+        why: d.why,
+      }))
+    );
 
     return reply.status(200).send(plan);
   });
@@ -133,6 +146,7 @@ async function startServer() {
   const bridgeUrl = process.env.BRIDGE_URL ?? "http://127.0.0.1:8001";
   const dbPath = process.env.DB_PATH ?? "./spend_it_right.db";
   const repo = new PlanRepository(dbPath);
+  const llm = new LlmClient({ config: config.llm, repo });
 
   let creators: CreatorRecord[];
   let posts: PostRecord[];
@@ -162,6 +176,7 @@ async function startServer() {
     config,
     configHash,
     repo,
+    llm,
     creators,
     posts,
     singleCollectionDate,
