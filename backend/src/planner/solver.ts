@@ -36,7 +36,6 @@ export interface SolveResult {
 }
 
 function fmtCoef(n: number): string {
-  // Fixed precision avoids scientific-notation edge cases in CPLEX LP text
   return Number.isFinite(n) ? n.toFixed(6) : "0.000000";
 }
 
@@ -75,9 +74,9 @@ export async function solveMainPlan(options: {
     a.creator.creator_id.localeCompare(b.creator.creator_id)
   );
 
-  if (sortedPool.length < brief.limits.min_creators) {
+  if (sortedPool.length === 0 || sortedPool.length < brief.limits.min_creators) {
     throw new InfeasiblePlanError(
-      `Only ${sortedPool.length} eligible creators available, fewer than min_creators (${brief.limits.min_creators}).`
+      `Only ${sortedPool.length} eligible creators available, fewer than required (${Math.max(1, brief.limits.min_creators)}).`
     );
   }
 

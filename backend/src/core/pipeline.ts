@@ -13,13 +13,15 @@ import {
   type Plan,
   type PostRecord,
   type PredictionRow,
-  type Rejected,
   type TopicMapRow,
 } from "./schemas.js";
 import { snapshot } from "./snapshot.js";
 import { computeAllCreatorValues } from "../planner/values.js";
-import { solveWithRules } from "../planner/rules.js";
+import { solveWithRules, type RulesSolveResult } from "../planner/rules.js";
 import { simulatePlan } from "../planner/simulate.js";
+import { InfeasiblePlanError } from "../planner/solver.js";
+import { buildExplanations } from "../planner/explain.js";
+import { analyzeInfeasibility } from "../planner/infeasible.js";
 import type { LlmClient } from "../llm/groq.js";
 import type { PlanRepository } from "../db/repo.js";
 
@@ -115,19 +117,40 @@ export async function buildPlan(params: {
     for (const a of params.audit) auditByCreator.set(a.creator_id, a);
   }
 
-  const rulesRes = await solveWithRules({
-    pool: eligible,
-    values,
-    snapshotPosts: params.snapshotPosts,
-    brief,
-    forecasts: params.trends,
-    topicMap: params.topics,
-    audit: params.audit,
-    config,
-    llm: params.llm,
-    hasInfluencerIntel: params.hasInfluencerIntel ?? !params.overrideMWithUsual,
-    planId: params.planId,
-  });
+  let rulesRes: RulesSolveResult;
+  try {
+    rulesRes = await solveWithRules({
+      pool: eligible,
+      values,
+      snapshotPosts: params.snapshotPosts,
+      brief,
+      forecasts: params.trends,
+      topicMap: params.topics,
+      audit: params.audit,
+      config,
+      llm: params.llm,
+      hasInfluencerIntel: params.hasInfluencerIntel ?? !params.overrideMWithUsual,
+      planId: params.planId,
+    });
+  } catch (err) {
+    if (err instanceof InfeasiblePlanError) {
+      const analysis = await analyzeInfeasibility({
+        creators: params.creators,
+        snapshotPosts: params.snapshotPosts,
+        brief,
+        asOf,
+        predictions: params.predictions,
+        trends: params.trends,
+        topics: params.topics,
+        audit: params.audit,
+        fit: params.fit,
+        config,
+        overrideMWithUsual: params.overrideMWithUsual,
+      });
+      throw new InfeasiblePlanError(analysis.message);
+    }
+    throw err;
+  }
 
   const solved = rulesRes.solved;
 
@@ -135,6 +158,25 @@ export async function buildPlan(params: {
     postsByCreator: solved.postsByCreator,
     values,
     config,
+  });
+
+  const explanations = await buildExplanations({
+    allCreators: params.creators,
+    pool: eligible,
+    whyOut: why_out,
+    values,
+    rulesRes,
+    sim,
+    snapshotPosts: params.snapshotPosts,
+    brief,
+    asOf,
+    predictions: params.predictions,
+    trends: params.trends,
+    topics: params.topics,
+    audit: params.audit,
+    fit: params.fit,
+    config,
+    overrideMWithUsual: params.overrideMWithUsual,
   });
 
   const eligibleById = new Map(eligible.map((e) => [e.creator.creator_id, e]));
@@ -160,32 +202,10 @@ export async function buildPlan(params: {
       expected: sim.creatorExpected.get(cid) ?? { low: 0, mid: 0, high: 0 },
       trust: auditRow ? auditRow.trust : null,
       flags: auditRow ? auditRow.flags : [],
-      reasons: ["Good expected views for the price"], // Expanded in Phase 6
-      evidence: [], // Expanded in Phase 6
+      reasons: explanations.reasonsByCreator.get(cid) ?? ["Good expected views for the price"],
+      evidence: explanations.evidenceByCreator.get(cid) ?? [],
     };
   });
-
-  // Basic top-5 unchosen list (refined with full priority in Phase 6)
-  const rejected: Rejected[] = eligible
-    .filter((e) => !solved.postsByCreator.has(e.creator.creator_id))
-    .map((e) => {
-      const val = values.get(e.creator.creator_id)!;
-      return {
-        creator: e.creator,
-        score: (val.p[0] ?? 0) * val.M,
-      };
-    })
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5)
-    .map(({ creator }) => {
-      const auditRow = auditByCreator.get(creator.creator_id);
-      return {
-        creator_id: creator.creator_id,
-        name: creator.name,
-        reason: why_out.get(creator.creator_id) ?? "Other choices gave more value for the budget",
-        trust: auditRow ? auditRow.trust : null,
-      };
-    });
 
   const seconds = Number(((Date.now() - startMs) / 1000).toFixed(3));
   const planId = params.planId ?? `pln_${crypto.randomBytes(4).toString("hex")}`;
@@ -199,9 +219,9 @@ export async function buildPlan(params: {
     spent_inr: spentInr,
     total_expected: sim.totalExpected,
     creators: creatorsOut,
-    rejected,
-    disagreements: rulesRes.disagreements,
-    would_change_if: [], // Expanded in Phase 6
+    rejected: explanations.rejected,
+    disagreements: explanations.disagreements,
+    would_change_if: explanations.wouldChangeIf,
     meta: {
       llm_model: params.llm?.model ?? config.llm.model,
       llm_cost_inr: Number(rulesRes.llmCostInr.toFixed(6)),
@@ -241,7 +261,9 @@ export async function runPlan(options: {
   });
 
   if (!outputs.predictions) {
-    throw new Error("Predictions are required for runPlan (use baseline helper in Phase 3 for no_intel).");
+    throw new Error(
+      "Predictions are required for runPlan (use baseline helper in Phase 3 for no_intel)."
+    );
   }
 
   const plan = await buildPlan({

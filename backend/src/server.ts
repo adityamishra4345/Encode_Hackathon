@@ -10,6 +10,8 @@ import { runPlan } from "./core/pipeline.js";
 import {
   ApproveRequestSchema,
   CreatePlanRequestSchema,
+  MessageRequestSchema,
+  ParseBriefRequestSchema,
   type CreatorRecord,
   type ErrorCode,
   type PostRecord,
@@ -19,6 +21,8 @@ import {
   PlanRepository,
   VersionConflictError,
 } from "./db/repo.js";
+import { handlePlanMessage } from "./llm/answer.js";
+import { parseBrief } from "./llm/brief.js";
 import { LlmClient } from "./llm/groq.js";
 import { getHighs, InfeasiblePlanError } from "./planner/solver.js";
 import { generateFakeData } from "./stubs/fakeData.js";
@@ -76,6 +80,16 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
     return { status: "ok" };
   });
 
+  app.post("/api/v1/briefs/parse", async (req, reply) => {
+    const body = ParseBriefRequestSchema.parse(req.body);
+    const { brief } = await parseBrief({
+      text: body.text,
+      config: ctx.config,
+      llm: ctx.llm,
+    });
+    return reply.status(200).send(brief);
+  });
+
   app.post("/api/v1/plans", async (req, reply) => {
     const body = CreatePlanRequestSchema.parse(req.body);
 
@@ -118,6 +132,20 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
     }
     return reply.status(200).send(plan);
   });
+
+  app.post<{ Params: { plan_id: string } }>(
+    "/api/v1/plans/:plan_id/messages",
+    async (req, reply) => {
+      const body = MessageRequestSchema.parse(req.body);
+      const res = await handlePlanMessage({
+        planId: req.params.plan_id,
+        message: body.message,
+        version: body.version,
+        ctx,
+      });
+      return reply.status(200).send(res);
+    }
+  );
 
   app.post<{ Params: { plan_id: string } }>(
     "/api/v1/plans/:plan_id/approve",
