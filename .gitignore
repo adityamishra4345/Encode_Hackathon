@@ -12,3 +12,4 @@ data/processed/
 
 # Contains raw YouTube video titles (regenerated locally by ml/topics/build_seeds.py)
 ml/topics/topic_seeds.json
+codebase.txt
