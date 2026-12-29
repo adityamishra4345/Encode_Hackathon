@@ -14,6 +14,7 @@ import type {
 } from "../core/schemas.js";
 import { addDays, computeSplits, snapshot } from "../core/snapshot.js";
 import { PlanRepository } from "../db/repo.js";
+import { LlmClient } from "../llm/groq.js";
 import { generateFakeData } from "../stubs/fakeData.js";
 import { alterPostsBeforeDate } from "./alter.js";
 import {
@@ -104,6 +105,7 @@ export async function runBacktestSuite(options: {
   bridgeUrl: string;
   isFinal: boolean;
   repo?: PlanRepository | undefined;
+  llm?: LlmClient | undefined;
 }): Promise<BacktestRow[]> {
   const { creators, posts, singleCollectionDate, splits, brief, config } = options;
   const dates = getBacktestDates(splits, options.isFinal);
@@ -147,7 +149,6 @@ export async function runBacktestSuite(options: {
 
     const baselinePreds = buildBaselinePredictions(fixedCreators, snap, baselineRange);
 
-    // Helper to record a planner run
     const recordPlanRun = async (
       runName: string,
       planPromise: Promise<Awaited<ReturnType<typeof buildPlan>>>,
@@ -190,6 +191,8 @@ export async function runBacktestSuite(options: {
         creators: fixedCreators,
         snapshotPosts: snap,
         config,
+        llm: options.llm,
+        skipExplanations: true,
       })
     );
 
@@ -230,7 +233,9 @@ export async function runBacktestSuite(options: {
         creators: fixedCreators,
         snapshotPosts: snap,
         config,
+        llm: options.llm,
         overrideMWithUsual: true,
+        skipExplanations: true,
       })
     );
 
@@ -248,7 +253,9 @@ export async function runBacktestSuite(options: {
         creators: fixedCreators,
         snapshotPosts: snap,
         config,
+        llm: options.llm,
         overrideMWithUsual: true,
+        skipExplanations: true,
       })
     );
 
@@ -266,6 +273,8 @@ export async function runBacktestSuite(options: {
         creators: fixedCreators,
         snapshotPosts: snap,
         config,
+        llm: options.llm,
+        skipExplanations: true,
       })
     );
 
@@ -283,6 +292,8 @@ export async function runBacktestSuite(options: {
         creators: fixedCreators,
         snapshotPosts: snap,
         config,
+        llm: options.llm,
+        skipExplanations: true,
       })
     );
 
@@ -319,6 +330,8 @@ export async function runBacktestSuite(options: {
           creators: fixedCreators,
           snapshotPosts: alteredSnap,
           config,
+          llm: options.llm,
+          skipExplanations: true,
         }),
         alteredSet
       );
@@ -336,6 +349,8 @@ export async function runBacktestSuite(options: {
           creators: fixedCreators,
           snapshotPosts: alteredSnap,
           config,
+          llm: options.llm,
+          skipExplanations: true,
         }),
         alteredSet
       );
@@ -347,12 +362,23 @@ export async function runBacktestSuite(options: {
 
 async function main() {
   const isFinal = process.argv.includes("--final");
+  const isReplay =
+    process.argv.includes("--replay") ||
+    (process.env.LLM_MODE ?? "").toLowerCase() === "replay";
+
   const config = loadConfig();
+  if (isReplay) {
+    config.llm.mode = "replay";
+  } else if (process.env.LLM_MODE === "off" || process.env.LLM_MODE === "live") {
+    config.llm.mode = process.env.LLM_MODE;
+  }
+
   const useStubs = (process.env.USE_STUBS ?? "true").toLowerCase() === "true";
   const bridgeUrl = process.env.BRIDGE_URL ?? "http://127.0.0.1:8001";
   const reportDir = path.resolve(process.cwd(), process.env.REPORT_DIR ?? "../report");
   const splitsPath = path.resolve(process.cwd(), process.env.ML_SPLITS_PATH ?? "../ml/splits.json");
   const repo = new PlanRepository(process.env.DB_PATH ?? "./spend_it_right.db");
+  const llm = new LlmClient({ config: config.llm, repo });
 
   let creators: CreatorRecord[];
   let posts: PostRecord[];
@@ -399,6 +425,7 @@ async function main() {
     bridgeUrl,
     isFinal,
     repo,
+    llm,
   });
 
   const { csvPath, mdPath } = writeBacktestReport(
@@ -413,7 +440,9 @@ async function main() {
   );
 
   repo.close();
-  console.log(`Backtest (${isFinal ? "final" : "tuning"}) complete:\n- ${csvPath}\n- ${mdPath}`);
+  console.log(
+    `Backtest (${isFinal ? "final" : "tuning"}, llm=${config.llm.mode}) complete:\n- ${csvPath}\n- ${mdPath}`
+  );
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

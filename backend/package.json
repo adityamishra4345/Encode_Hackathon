@@ -7,7 +7,12 @@
     "dev:api": "tsx watch src/server.ts",
     "build": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "backtest": "tsx src/backtest/run.ts",
+    "backtest:replay": "tsx src/backtest/run.ts --replay",
+    "backtest:final": "tsx src/backtest/run.ts --final --replay",
+    "tune": "tsx src/backtest/tune.ts",
+    "bridge": "uvicorn bridge.app:app --host 127.0.0.1 --port 8001"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.0",

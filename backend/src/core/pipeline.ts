@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { AppConfig } from "./config.js";
-import { evaluateEligibility } from "./eligibility.js";
+import { evaluateEligibility, type EligibleCreator } from "./eligibility.js";
 import { runAgents, type AgentsOnFlags } from "./agents.js";
 import {
   PlanSchema,
@@ -16,14 +16,108 @@ import {
   type TopicMapRow,
 } from "./schemas.js";
 import { snapshot } from "./snapshot.js";
-import { computeAllCreatorValues } from "../planner/values.js";
+import { computeAllCreatorValues, type CreatorValues } from "../planner/values.js";
 import { solveWithRules, type RulesSolveResult } from "../planner/rules.js";
-import { simulatePlan } from "../planner/simulate.js";
-import { InfeasiblePlanError } from "../planner/solver.js";
+import { simulatePlan, type SimulationResult } from "../planner/simulate.js";
+import { InfeasiblePlanError, type ExtraCut } from "../planner/solver.js";
 import { buildExplanations } from "../planner/explain.js";
 import { analyzeInfeasibility } from "../planner/infeasible.js";
 import type { LlmClient } from "../llm/groq.js";
 import type { PlanRepository } from "../db/repo.js";
+
+export interface PortfolioCandidate {
+  rulesRes: RulesSolveResult;
+  sim: SimulationResult;
+  scoreJ: number;
+}
+
+export interface PortfolioChoiceResult {
+  chosen: PortfolioCandidate;
+  candidates: PortfolioCandidate[];
+  totalLlmCostInr: number;
+}
+
+/**
+ * Section 11: Portfolio choice when portfolio.k > 1.
+ * Generates up to k distinct candidate plans via no-good cuts (sum_{i in S} y_i <= |S| - 2),
+ * simulates each with the same seeded draws, and picks the largest
+ * J = mean(total) - alpha * (mean(total) - P10(total)).
+ */
+export async function choosePortfolio(options: {
+  pool: EligibleCreator[];
+  values: Map<string, CreatorValues>;
+  snapshotPosts: PostRecord[];
+  brief: Brief;
+  forecasts: ForecastRow[] | null;
+  topicMap: TopicMapRow[] | null;
+  audit: AuditRow[] | null;
+  config: AppConfig;
+  llm?: LlmClient | undefined;
+  hasInfluencerIntel: boolean;
+  planId?: string | undefined;
+}): Promise<PortfolioChoiceResult> {
+  const kMax = Math.max(1, options.config.portfolio.k);
+  const alpha = options.config.portfolio.alpha;
+  const extraCuts: ExtraCut[] = [];
+  const candidates: PortfolioCandidate[] = [];
+  let totalLlmCostInr = 0;
+
+  for (let iter = 0; iter < kMax; iter++) {
+    let rulesRes: RulesSolveResult;
+    try {
+      rulesRes = await solveWithRules({
+        pool: options.pool,
+        values: options.values,
+        snapshotPosts: options.snapshotPosts,
+        brief: options.brief,
+        forecasts: options.forecasts,
+        topicMap: options.topicMap,
+        audit: options.audit,
+        config: options.config,
+        llm: options.llm,
+        hasInfluencerIntel: options.hasInfluencerIntel,
+        extraCuts: extraCuts.length > 0 ? [...extraCuts] : undefined,
+        planId: options.planId,
+      });
+    } catch (err) {
+      if (err instanceof InfeasiblePlanError) {
+        if (candidates.length === 0) throw err;
+        break;
+      }
+      throw err;
+    }
+
+    totalLlmCostInr += rulesRes.llmCostInr;
+
+    const sim = simulatePlan({
+      postsByCreator: rulesRes.solved.postsByCreator,
+      values: options.values,
+      config: options.config,
+    });
+
+    const scoreJ = sim.totalMean - alpha * (sim.totalMean - sim.totalP10);
+    candidates.push({ rulesRes, sim, scoreJ });
+
+    const selectedIds = Array.from(rulesRes.solved.postsByCreator.keys()).sort();
+    if (selectedIds.length < 2) {
+      break;
+    }
+    extraCuts.push({
+      creatorIds: selectedIds,
+      maxSelected: selectedIds.length - 2,
+    });
+  }
+
+  let best = candidates[0]!;
+  for (let i = 1; i < candidates.length; i++) {
+    const cand = candidates[i]!;
+    if (cand.scoreJ > best.scoreJ) {
+      best = cand;
+    }
+  }
+
+  return { chosen: best, candidates, totalLlmCostInr };
+}
 
 export function assertPlanLimits(plan: Plan, config: AppConfig): void {
   const { limits, budget_inr } = plan.brief;
@@ -87,6 +181,7 @@ export async function buildPlan(params: {
   snapshotPosts: PostRecord[];
   config: AppConfig;
   overrideMWithUsual?: boolean | undefined;
+  skipExplanations?: boolean | undefined;
 }): Promise<Plan> {
   const startMs = Date.now();
   const { brief, asOf, config } = params;
@@ -117,9 +212,9 @@ export async function buildPlan(params: {
     for (const a of params.audit) auditByCreator.set(a.creator_id, a);
   }
 
-  let rulesRes: RulesSolveResult;
+  let portfolio: PortfolioChoiceResult;
   try {
-    rulesRes = await solveWithRules({
+    portfolio = await choosePortfolio({
       pool: eligible,
       values,
       snapshotPosts: params.snapshotPosts,
@@ -152,32 +247,36 @@ export async function buildPlan(params: {
     throw err;
   }
 
+  const rulesRes = portfolio.chosen.rulesRes;
   const solved = rulesRes.solved;
+  const sim = portfolio.chosen.sim;
 
-  const sim = simulatePlan({
-    postsByCreator: solved.postsByCreator,
-    values,
-    config,
-  });
-
-  const explanations = await buildExplanations({
-    allCreators: params.creators,
-    pool: eligible,
-    whyOut: why_out,
-    values,
-    rulesRes,
-    sim,
-    snapshotPosts: params.snapshotPosts,
-    brief,
-    asOf,
-    predictions: params.predictions,
-    trends: params.trends,
-    topics: params.topics,
-    audit: params.audit,
-    fit: params.fit,
-    config,
-    overrideMWithUsual: params.overrideMWithUsual,
-  });
+  const explanations = params.skipExplanations
+    ? {
+        reasonsByCreator: new Map<string, string[]>(),
+        evidenceByCreator: new Map(),
+        rejected: [],
+        disagreements: rulesRes.disagreements,
+        wouldChangeIf: [],
+      }
+    : await buildExplanations({
+        allCreators: params.creators,
+        pool: eligible,
+        whyOut: why_out,
+        values,
+        rulesRes,
+        sim,
+        snapshotPosts: params.snapshotPosts,
+        brief,
+        asOf,
+        predictions: params.predictions,
+        trends: params.trends,
+        topics: params.topics,
+        audit: params.audit,
+        fit: params.fit,
+        config,
+        overrideMWithUsual: params.overrideMWithUsual,
+      });
 
   const eligibleById = new Map(eligible.map((e) => [e.creator.creator_id, e]));
   const selectedIds = Array.from(solved.postsByCreator.keys()).sort();
@@ -224,7 +323,7 @@ export async function buildPlan(params: {
     would_change_if: explanations.wouldChangeIf,
     meta: {
       llm_model: params.llm?.model ?? config.llm.model,
-      llm_cost_inr: Number(rulesRes.llmCostInr.toFixed(6)),
+      llm_cost_inr: Number(portfolio.totalLlmCostInr.toFixed(6)),
       seconds,
     },
   });
