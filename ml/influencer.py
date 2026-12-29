@@ -1,31 +1,35 @@
 """
-Influencer Intel (Member 1 `ml/influencer.py`) — clean, CPU-only, zero-leakage champion.
+Influencer Intel v1 (`ml/influencer.py`) — Member 1 contract-ready, CPU-only module.
 
-Selected from full bake-off & semantic ablation (documented in EnCode_experiments/):
-- Features: 70 history-only (`predict_creators`) / 119 post-level (`predict_posts`)
-  including shrinkage-smoothed duration-bucket ratios, deep format/EWMA/quantile history,
-  causal past-target (y_j <= t-7d) stats, cadence/gap ratios, and title hook cues.
-- Point model: 2-seed bagged LightGBM L1 (MAE loss — directly optimizes PS metric).
-- 80% ranges: LightGBM Quantile (q10, q90) + symmetric CQR calibrated strictly on the
-  last 10% of `train_seen` dates (zero tuning leakage).
+Backend contracts (Team Plan p. 8-9):
+    predict_creators(posts, as_of)
+        -> DataFrame(['creator_id', 'usual_result', 'log_low', 'log_mid', 'log_high', 'history_posts'])
+    predict_posts(posts, as_of)
+        -> DataFrame(['post_id', 'creator_id', 'published_at', 'usual_result', 'log_low', 'log_mid', 'log_high', 'history_posts'])
 
-Anti-leakage rules (PS p.12 Rule 4 & Team Plan p.8-9):
+Anti-leakage guarantees (PS p.12 Rule 4 & Team Plan p.8-9):
+- Strictly excludes every post with `published_at >= as_of`.
 - View-based features & `usual_result` strictly use posts with `published_at <= t - 7 days`.
 - NEVER uses `followers`, `price_per_post_inr`, or `creator_id` as model inputs.
-- Reads `train` + `tuning` ONLY in `main()` (never `final_test` or `buffer_30d`).
+- Never caches by `post_id` — computes features dynamically on whatever `posts` table is passed in.
+- Frozen models in `ml/artifacts/influencer_models.joblib` are trained strictly on `train_seen`.
 """
 from __future__ import annotations
 
 import math
 import re
 from pathlib import Path
+from typing import Any, Iterable
 
+import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
 POSTS_PATH = ROOT / "data" / "processed" / "posts.parquet"
+ARTIFACT_DIR = ROOT / "ml" / "artifacts"
+MODEL_PATH = ARTIFACT_DIR / "influencer_models.joblib"
 LAG_SEC = 7 * 86400
 
 HASHTAG_RE = re.compile(r"#\w+")
@@ -77,6 +81,16 @@ POST_FEATS = HIST_FEATS + [
     "is_part_series", "is_vs", "is_review", "is_live", "is_tutorial",
     "is_official", "is_news", "has_year", "has_money", "is_all_caps",
 ]
+
+_NON_COMPUTED_COLS = {
+    "is_short", "log_duration", "dow_sin", "dow_cos", "hour_sin", "hour_cos",
+    "month_sin", "month_cos", "title_len", "word_count", "avg_word_len",
+    "hashtag_count", "has_shorts_tag", "has_question", "has_exclaim",
+    "has_number", "has_pipe_colon", "upper_ratio", "non_ascii_ratio",
+    "has_devanagari", "has_emoji_like", "is_part_series", "is_vs",
+    "is_review", "is_live", "is_tutorial", "is_official", "is_news",
+    "has_year", "has_money", "is_all_caps",
+}
 
 
 def _dur_bucket(sec: float) -> int:
@@ -150,19 +164,58 @@ def _title_features(titles: list[str]) -> dict[str, np.ndarray]:
     return out
 
 
-def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd.DataFrame:
-    """Build strictly 7-day-lag tabular features per eligible post (>= 10 allowed prior posts)."""
-    df = df.copy()
-    df["published_at"] = pd.to_datetime(df["published_at"], utc=True)
-    df["views"] = df["views"].astype(np.float64)
-    df["duration_second"] = pd.to_numeric(df["duration_second"], errors="coerce").fillna(0.0).clip(lower=0.0)
-    df["is_short"] = df["is_short"].astype(np.float32)
-    df = df.sort_values(["creator_id", "published_at", "post_id"]).reset_index(drop=True)
+def _normalize_posts(posts: pd.DataFrame | Iterable[dict[str, Any]]) -> pd.DataFrame:
+    df = posts.copy() if isinstance(posts, pd.DataFrame) else pd.DataFrame(list(posts))
+    if df.empty:
+        return df
+    df["post_id"] = df["post_id"].astype(str)
+    df["creator_id"] = df["creator_id"].astype(str)
+    df["published_at"] = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
+    df = df.loc[df["published_at"].notna()].copy()
+    df["views"] = pd.to_numeric(df["views"], errors="coerce").fillna(0.0).clip(lower=0.0).astype(np.float64)
+    if "duration_second" not in df.columns:
+        df["duration_second"] = 0.0
+    else:
+        df["duration_second"] = pd.to_numeric(df["duration_second"], errors="coerce").fillna(0.0).clip(lower=0.0)
+    if "is_short" not in df.columns:
+        df["is_short"] = False
+    df["is_short"] = df["is_short"].fillna(False).astype(np.float32)
+    if "title" not in df.columns:
+        df["title"] = ""
+    else:
+        df["title"] = df["title"].fillna("").astype(str)
+    return df
 
+
+def _to_utc_ts(val: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(val)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def build_features(
+    df: pd.DataFrame,
+    max_hist_override: int | None = None,
+    query_mask: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """
+    Build strictly 7-day-lag tabular features per eligible post (>= 10 allowed prior posts).
+    If `query_mask` is provided (length == len(df)), computes full rows only where True
+    (fast path for `predict_creators`!).
+    """
+    df = df.copy()
+    if query_mask is not None:
+        df["_is_query"] = np.asarray(query_mask, dtype=bool)
+    else:
+        df["_is_query"] = True
+
+    df = df.sort_values(["creator_id", "published_at", "post_id"]).reset_index(drop=True)
     n = len(df)
+    if n == 0:
+        return pd.DataFrame()
+
     epoch = pd.Timestamp("1970-01-01", tz="UTC")
     ts_sec = (df["published_at"] - epoch).dt.total_seconds().to_numpy(dtype=np.float64)
-    views = df["views"].to_numpy()
+    views = df["views"].to_numpy(dtype=np.float64)
     logv = np.log1p(views)
     dur = df["duration_second"].to_numpy(dtype=np.float64)
     logd = np.log1p(dur)
@@ -170,27 +223,20 @@ def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd
     dw_arr = df["published_at"].dt.day_of_week.to_numpy(dtype=np.int32)
     hr_arr = df["published_at"].dt.hour.to_numpy(dtype=np.int32)
     bk_arr = np.array([_dur_bucket(x) for x in dur], dtype=np.int32)
+    is_q = df["_is_query"].to_numpy(dtype=bool)
 
-    feat_names = [
-        c for c in POST_FEATS
-        if c not in {
-            "is_short", "log_duration", "dow_sin", "dow_cos", "hour_sin", "hour_cos",
-            "month_sin", "month_cos", "title_len", "word_count", "avg_word_len",
-            "hashtag_count", "has_shorts_tag", "has_question", "has_exclaim",
-            "has_number", "has_pipe_colon", "upper_ratio", "non_ascii_ratio",
-            "has_devanagari", "has_emoji_like", "is_part_series", "is_vs",
-            "is_review", "is_live", "is_tutorial", "is_official", "is_news",
-            "has_year", "has_money", "is_all_caps",
-        }
-    ]
+    feat_names = [c for c in POST_FEATS if c not in _NON_COMPUTED_COLS]
     f = {k: np.zeros(n, dtype=np.float32) for k in feat_names}
     usual_10 = np.full(n, np.nan, dtype=np.float64)
     hist_posts = np.zeros(n, dtype=np.int32)
 
     for _, idx in df.groupby("creator_id", sort=False).indices.items():
+        if not is_q[idx].any():
+            continue
         t_c, v_c, lv_c = ts_sec[idx], views[idx], logv[idx]
         d_c, ld_c, s_c = dur[idx], logd[idx], ish[idx]
         dw_c, hr_c, bk_c = dw_arr[idx], hr_arr[idx], bk_arr[idx]
+        q_c = is_q[idx]
         m = len(idx)
 
         end_pos = np.searchsorted(t_c, t_c - LAG_SEC, side="right")
@@ -210,7 +256,6 @@ def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd
             ew_fast[j] = 0.4 * lv_c[j] + 0.6 * ew_fast[j - 1]
             ew_slow[j] = 0.15 * lv_c[j] + 0.85 * ew_slow[j - 1]
 
-        # Strictly causal past targets (y_j using only posts <= t_j - 7d)
         y_past_c = np.full(m, np.nan, dtype=np.float64)
         for j in range(m):
             ej = int(end_pos[j])
@@ -226,6 +271,8 @@ def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd
         ptr = 0
 
         for k in range(m):
+            if not q_c[k]:
+                continue
             e = int(end_pos[k])
             if e < 10:
                 continue
@@ -254,18 +301,15 @@ def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd
                 vis_v, vis_lv, vis_d, vis_s = v_c[vs:e], lv_c[vs:e], d_c[vs:e], s_c[vs:e]
                 lb = math.log1p(float(np.median(vis_v)))
                 f["log_hist_posts"][gi] = math.log1p(len(vis_v))
-                f["log_usual_10"][gi] = lb
-                f["log_mean_10"][gi] = float(np.mean(vis_lv))
+                f["log_usual_10"][gi], f["log_mean_10"][gi] = lb, float(np.mean(vis_lv))
                 f["r_last1_vs_10"][gi] = float(vis_lv[-1] - lb)
                 f["r_last2_vs_10"][gi] = float(np.median(vis_lv[-2:]) - lb)
                 f["r_mean10_vs_med10"][gi] = float(np.mean(vis_lv) - lb)
                 q10, q25, q75, q90 = np.percentile(vis_lv, [10, 25, 75, 90])
-                f["std_log_10"][gi] = float(np.std(vis_lv))
-                f["iqr_log_10"][gi] = float(q75 - q25)
+                f["std_log_10"][gi], f["iqr_log_10"][gi] = float(np.std(vis_lv)), float(q75 - q25)
                 f["q10_rel_10"][gi], f["q25_rel_10"][gi] = float(q10 - lb), float(q25 - lb)
                 f["q75_rel_10"][gi], f["q90_rel_10"][gi] = float(q75 - lb), float(q90 - lb)
-                f["min_log_10"][gi] = float(np.min(vis_lv) - lb)
-                f["max_log_10"][gi] = float(np.max(vis_lv) - lb)
+                f["min_log_10"][gi], f["max_log_10"][gi] = float(np.min(vis_lv) - lb), float(np.max(vis_lv) - lb)
                 f["range_log_10"][gi] = float(np.max(vis_lv) - np.min(vis_lv))
                 f["std_log_20"][gi], f["iqr_log_20"][gi] = f["std_log_10"][gi], f["iqr_log_10"][gi]
                 f["q10_rel_20"][gi], f["q90_rel_20"][gi] = f["q10_rel_10"][gi], f["q90_rel_10"][gi]
@@ -286,8 +330,7 @@ def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd
                 is_s = s_c[k] >= 0.5
                 cnt_f = len(sh3) if is_s else len(lg3)
                 raw_r = sr if is_s else lr
-                f["fmt_count_this"][gi] = float(cnt_f)
-                f["fmt_share_this"][gi] = float(cnt_f / len(vis_v))
+                f["fmt_count_this"][gi], f["fmt_share_this"][gi] = float(cnt_f), float(cnt_f / len(vis_v))
                 f["fmt_ratio_raw"][gi] = raw_r if cnt_f > 0 else 0.0
                 f["fmt_ratio_shrunk"][gi] = (raw_r * cnt_f / (cnt_f + 3.0)) if cnt_f > 0 else 0.0
                 f["has_fmt_hist"][gi] = 1.0 if cnt_f > 0 else 0.0
@@ -418,29 +461,39 @@ def build_features(df: pd.DataFrame, max_hist_override: int | None = None) -> pd
                 f["dur_bk_ratio_shrunk"][gi] = float((np.median(blv[-25:]) - lu10) * nbk / (nbk + 5.0))
                 f["dur_bk_std"][gi] = float(np.std(blv[-25:])) if nbk >= 2 else 0.0
 
-    mask = hist_posts >= 10
-    sub = df.loc[mask, ["post_id", "creator_id", "published_at", "title", "views", "duration_second", "is_short", "split", "is_unseen"]].copy()
-    sub["hist_posts"] = hist_posts[mask]
-    sub["usual_result"] = usual_10[mask]
-    sub["y"] = np.log((sub["views"].to_numpy() + 1.0) / (sub["usual_result"].to_numpy() + 1.0)).astype(np.float32)
-    sub["log_duration"] = np.log1p(sub["duration_second"].to_numpy()).astype(np.float32)
-    dt = sub["published_at"]
+    mask = (hist_posts >= 10) & is_q
+    if not mask.any():
+        return pd.DataFrame()
+
+    keep_meta = [c for c in ["post_id", "creator_id", "published_at", "views", "duration_second", "is_short", "split", "is_unseen"] if c in df.columns]
+    base = df.loc[mask, keep_meta].reset_index(drop=True)
+    dt = base["published_at"]
     dow = dt.dt.day_of_week.to_numpy(dtype=np.float32)
     hr = dt.dt.hour.to_numpy(dtype=np.float32)
     mo = dt.dt.month.to_numpy(dtype=np.float32)
-    sub["dow_sin"], sub["dow_cos"] = np.sin(2 * math.pi * dow / 7.0), np.cos(2 * math.pi * dow / 7.0)
-    sub["hour_sin"], sub["hour_cos"] = np.sin(2 * math.pi * hr / 24.0), np.cos(2 * math.pi * hr / 24.0)
-    sub["month_sin"], sub["month_cos"] = np.sin(2 * math.pi * (mo - 1.0) / 12.0), np.cos(2 * math.pi * (mo - 1.0) / 12.0)
+    u10_m = usual_10[mask]
+
+    extra: dict[str, Any] = {
+        "hist_posts": hist_posts[mask],
+        "usual_result": u10_m,
+        "y": np.log((base["views"].to_numpy() + 1.0) / (u10_m + 1.0)).astype(np.float32),
+        "log_duration": np.log1p(base["duration_second"].to_numpy()).astype(np.float32),
+        "dow_sin": np.sin(2 * math.pi * dow / 7.0),
+        "dow_cos": np.cos(2 * math.pi * dow / 7.0),
+        "hour_sin": np.sin(2 * math.pi * hr / 24.0),
+        "hour_cos": np.cos(2 * math.pi * hr / 24.0),
+        "month_sin": np.sin(2 * math.pi * (mo - 1.0) / 12.0),
+        "month_cos": np.cos(2 * math.pi * (mo - 1.0) / 12.0),
+    }
     for k, arr in f.items():
-        sub[k] = arr[mask]
-    for k, arr in _title_features(sub["title"].tolist()).items():
-        sub[k] = arr
-    return sub.drop(columns=["title"]).reset_index(drop=True)
+        extra[k] = arr[mask]
+    for k, arr in _title_features(df.loc[mask, "title"].tolist()).items():
+        extra[k] = arr
+
+    return pd.concat([base, pd.DataFrame(extra)], axis=1)
 
 
-def fit_point_and_range(
-    tr: pd.DataFrame, feats: list[str], n_estimators: int
-) -> tuple[list[lgb.LGBMRegressor], lgb.LGBMRegressor, lgb.LGBMRegressor, float]:
+def fit_point_and_range(tr: pd.DataFrame, feats: list[str], n_estimators: int) -> dict[str, Any]:
     """Fit 2-seed bagged LightGBM L1 + quantile q10/q90 + CQR delta from last 10% of train."""
     X_tr, y_tr = tr[feats].to_numpy(dtype=np.float32), tr["y"].to_numpy(dtype=np.float32)
     point_models = []
@@ -460,7 +513,6 @@ def fit_point_and_range(
         colsample_bytree=0.65, reg_alpha=2.0, reg_lambda=15.0,
         n_jobs=-1, random_state=42, verbose=-1,
     )
-    # Calibrate CQR margin strictly on held-out tail of train_seen (zero tuning leakage)
     t_cut = tr["published_at"].quantile(0.90)
     tr_fit, tr_cal = tr[tr["published_at"] <= t_cut], tr[tr["published_at"] > t_cut]
     q10_c = lgb.LGBMRegressor(alpha=0.10, **q_params).fit(tr_fit[feats].to_numpy(dtype=np.float32), tr_fit["y"].to_numpy(dtype=np.float32))
@@ -472,7 +524,112 @@ def fit_point_and_range(
 
     q10 = lgb.LGBMRegressor(alpha=0.10, **q_params).fit(X_tr, y_tr)
     q90 = lgb.LGBMRegressor(alpha=0.90, **q_params).fit(X_tr, y_tr)
-    return point_models, q10, q90, delta
+    return {"point_models": point_models, "q10": q10, "q90": q90, "delta": delta, "features": list(feats)}
+
+
+def _predict_bundle(bundle: dict[str, Any], feat_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    X = feat_df[bundle["features"]].to_numpy(dtype=np.float32)
+    mid = sum(m.predict(X) for m in bundle["point_models"]) / len(bundle["point_models"])
+    lo_r, hi_r = bundle["q10"].predict(X), bundle["q90"].predict(X)
+    d = float(bundle["delta"])
+    lo = np.minimum(lo_r, hi_r) - d
+    hi = np.maximum(lo_r, hi_r) + d
+    # Guarantee monotonic log_low <= log_mid <= log_high
+    lo = np.minimum(lo, mid)
+    hi = np.maximum(hi, mid)
+    return lo.astype(np.float64), mid.astype(np.float64), hi.astype(np.float64)
+
+
+def load_artifacts(path: Path = MODEL_PATH) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"Missing frozen Influencer Intel models at {path}. Run `python ml/influencer.py` first.")
+    return joblib.load(path)
+
+
+def predict_creators(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.DataFrame:
+    """
+    Exact Team Plan (p. 8-9) Python contract:
+        predict_creators(posts, as_of)
+        -> DataFrame(['creator_id', 'usual_result', 'log_low', 'log_mid', 'log_high', 'history_posts'])
+
+    Strictly excludes `published_at >= as_of`; all view-based features and `usual_result`
+    strictly use `published_at <= as_of - 7 days`. Never caches by `post_id` or uses `followers`.
+    """
+    cols_out = ["creator_id", "usual_result", "log_low", "log_mid", "log_high", "history_posts"]
+    cutoff = _to_utc_ts(as_of)
+    df = _normalize_posts(posts)
+    if df.empty:
+        return pd.DataFrame(columns=cols_out)
+    df = df.loc[df["published_at"] < cutoff].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols_out)
+
+    # Append 1 dummy query row per creator at `as_of` (no views read; no future title/duration)
+    cids = sorted(df["creator_id"].unique().tolist())
+    q_rows = pd.DataFrame({
+        "post_id": [f"__query__{c}" for c in cids],
+        "creator_id": cids,
+        "published_at": [cutoff] * len(cids),
+        "views": np.zeros(len(cids), dtype=np.float64),
+        "duration_second": np.zeros(len(cids), dtype=np.float64),
+        "is_short": np.zeros(len(cids), dtype=np.float32),
+        "title": [""] * len(cids),
+    })
+    keep_cols = ["post_id", "creator_id", "published_at", "views", "duration_second", "is_short", "title"]
+    comb = pd.concat([df[keep_cols], q_rows], ignore_index=True)
+    q_mask = np.zeros(len(comb), dtype=bool)
+    q_mask[len(df):] = True
+
+    feat_df = build_features(comb, query_mask=q_mask)
+    if feat_df.empty:
+        return pd.DataFrame(columns=cols_out)
+
+    bundle = load_artifacts()["creators"]
+    lo, mid, hi = _predict_bundle(bundle, feat_df)
+    return pd.DataFrame({
+        "creator_id": feat_df["creator_id"].astype(str),
+        "usual_result": feat_df["usual_result"].astype(np.float64),
+        "log_low": lo,
+        "log_mid": mid,
+        "log_high": hi,
+        "history_posts": feat_df["hist_posts"].astype(np.int64),
+    }).sort_values("creator_id").reset_index(drop=True)
+
+
+def predict_posts(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.DataFrame:
+    """
+    Post-level contract function (Team Plan p. 9):
+        predict_posts(posts, as_of)
+        -> DataFrame(['post_id', 'creator_id', 'published_at', 'usual_result', 'log_low', 'log_mid', 'log_high', 'history_posts'])
+
+    Strictly excludes `published_at >= as_of`; each post's view-based features use only
+    posts with `published_at <= post.published_at - 7 days`.
+    """
+    cols_out = ["post_id", "creator_id", "published_at", "usual_result", "log_low", "log_mid", "log_high", "history_posts"]
+    cutoff = _to_utc_ts(as_of)
+    df = _normalize_posts(posts)
+    if df.empty:
+        return pd.DataFrame(columns=cols_out)
+    df = df.loc[df["published_at"] < cutoff].copy()
+    if df.empty:
+        return pd.DataFrame(columns=cols_out)
+
+    feat_df = build_features(df)
+    if feat_df.empty:
+        return pd.DataFrame(columns=cols_out)
+
+    bundle = load_artifacts()["posts"]
+    lo, mid, hi = _predict_bundle(bundle, feat_df)
+    return pd.DataFrame({
+        "post_id": feat_df["post_id"].astype(str),
+        "creator_id": feat_df["creator_id"].astype(str),
+        "published_at": feat_df["published_at"],
+        "usual_result": feat_df["usual_result"].astype(np.float64),
+        "log_low": lo,
+        "log_mid": mid,
+        "log_high": hi,
+        "history_posts": feat_df["hist_posts"].astype(np.int64),
+    }).sort_values(["creator_id", "published_at", "post_id"]).reset_index(drop=True)
 
 
 def bootstrap_ci_mae(y: np.ndarray, pred: np.ndarray, creator_ids: np.ndarray, n_boot: int = 1000) -> tuple[float, float, float, float]:
@@ -486,25 +643,22 @@ def bootstrap_ci_mae(y: np.ndarray, pred: np.ndarray, creator_ids: np.ndarray, n
     return float(np.abs(y - pred).mean()), float(imp.mean()), float(lo), float(hi)
 
 
-def report_suite(name: str, feats: list[str], n_est: int, tr: pd.DataFrame, ts: pd.DataFrame, tu: pd.DataFrame, tu3: pd.DataFrame) -> None:
-    models, q10, q90, delta = fit_point_and_range(tr, feats, n_est)
+def _report_bundle(name: str, bundle: dict[str, Any], tr: pd.DataFrame, ts: pd.DataFrame, tu: pd.DataFrame, tu3: pd.DataFrame) -> None:
     base_lo, base_hi = float(np.quantile(tr["y"], 0.10)), float(np.quantile(tr["y"], 0.90))
     base_w = base_hi - base_lo
-
-    print(f"\n=== {name} ({len(feats)} features, 2-seed LightGBM L1) ===")
+    print(f"\n=== {name} ({len(bundle['features'])} features, 2-seed LightGBM L1) ===")
     for label, df in [("tuning_seen", ts), ("tuning_unseen", tu), ("tuning_unseen_3post", tu3)]:
-        X, y = df[feats].to_numpy(dtype=np.float32), df["y"].to_numpy(dtype=np.float32)
-        pred = sum(m.predict(X) for m in models) / len(models)
-        mae, imp, ci_lo, ci_hi = bootstrap_ci_mae(y, pred, df["creator_id"].to_numpy())
+        y = df["y"].to_numpy(dtype=np.float32)
+        _, mid, _ = _predict_bundle(bundle, df)
+        mae, imp, ci_lo, ci_hi = bootstrap_ci_mae(y, mid, df["creator_id"].to_numpy())
         win = "CLEAR WIN" if ci_lo > 0 else "no clear win"
         print(f"  {label:<20} MAE={mae:.4f} (base={np.abs(y).mean():.4f}, imp={imp:+.4f}, 95%CI=[{ci_lo:+.4f},{ci_hi:+.4f}]) {win}")
     for label, df in [("tuning_seen", ts), ("tuning_unseen", tu)]:
-        X, y = df[feats].to_numpy(dtype=np.float32), df["y"].to_numpy(dtype=np.float32)
-        lo_p, hi_p = q10.predict(X), q90.predict(X)
-        lo, hi = np.minimum(lo_p, hi_p) - delta, np.maximum(lo_p, hi_p) + delta
+        y = df["y"].to_numpy(dtype=np.float32)
+        lo, _, hi = _predict_bundle(bundle, df)
         cov = float(np.mean((y >= lo) & (y <= hi))) * 100.0
         w = float(np.mean(hi - lo))
-        print(f"  80% range {label:<13} cov={cov:5.2f}%  width={w:.4f} (base={base_w:.4f}, CQR delta={delta:+.4f})")
+        print(f"  80% range {label:<13} cov={cov:5.2f}%  width={w:.4f} (base={base_w:.4f}, CQR delta={bundle['delta']:+.4f})")
 
 
 def main():
@@ -521,8 +675,15 @@ def main():
     tu = df[(df["split"] == "tuning") & (df["is_unseen"])].reset_index(drop=True)
     tu3 = df_u3[df_u3["split"] == "tuning"].reset_index(drop=True)
 
-    report_suite("1) predict_creators (history-only)", HIST_FEATS, 450, tr, ts, tu, tu3)
-    report_suite("2) predict_posts (+duration buckets/format/title)", POST_FEATS, 900, tr, ts, tu, tu3)
+    b_creators = fit_point_and_range(tr, HIST_FEATS, 450)
+    b_posts = fit_point_and_range(tr, POST_FEATS, 900)
+
+    ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"creators": b_creators, "posts": b_posts, "train_end": "2026-08-06"}, MODEL_PATH, compress=3)
+    print(f"Saved frozen artifacts: {MODEL_PATH} ({MODEL_PATH.stat().st_size / (1024 ** 2):.2f} MB)")
+
+    _report_bundle("1) predict_creators (history-only)", b_creators, tr, ts, tu, tu3)
+    _report_bundle("2) predict_posts (+duration buckets/format/title)", b_posts, tr, ts, tu, tu3)
 
 
 if __name__ == "__main__":

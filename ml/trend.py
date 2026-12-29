@@ -1,7 +1,25 @@
-"""Trend Scout v1: past-only features + Ridge/LightGBM blend on daily topic counts."""
+"""
+Trend Scout v1 (`ml/trend.py`) — Member 1 contract-ready module.
+
+Backend contract (Team Plan p. 8-9):
+    forecast(posts, as_of) -> DataFrame(['topic_id', 'label', 'growth'])
+
+Guarantees:
+- Strictly ignores every post with `published_at >= as_of` (no future leakage).
+- Calls `ml.topics.topic_mapper.topic_map(posts, as_of)` dynamically on whatever
+  `posts` table is passed in (never reuses precomputed counts on altered data).
+- Loads frozen Ridge + LightGBM models from `ml/artifacts/trend_model.joblib`
+  (trained strictly on `train_seen <= 2026-07-10`).
+- Local training / tuning (`python ml/trend.py`) uses `topic_counts_pretest.parquet`
+  and writes `ml/artifacts/trend_model.joblib`.
+"""
+from __future__ import annotations
+
 import math
 from pathlib import Path
+from typing import Any, Iterable
 
+import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
@@ -11,6 +29,9 @@ from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parent.parent
 COUNTS = ROOT / "data" / "processed" / "topic_counts_pretest.parquet"
+TOPICS_CSV = ROOT / "ml" / "topics" / "topics.csv"
+ARTIFACT_DIR = ROOT / "ml" / "artifacts"
+MODEL_PATH = ARTIFACT_DIR / "trend_model.joblib"
 
 # 5 weekly tuning forecast dates (2026-09-04 + 27 days = 2026-10-01, exact end of tuning)
 TUNE_DATES = ["2026-08-07", "2026-08-14", "2026-08-21", "2026-08-28", "2026-09-04"]
@@ -26,6 +47,11 @@ FEATURES = [
 ]
 
 
+def _load_topic_labels() -> dict[str, str]:
+    df = pd.read_csv(TOPICS_CSV, usecols=["topic_id", "label"])
+    return dict(zip(df["topic_id"].astype(str), df["label"].astype(str)))
+
+
 def load_daily_grids(path: Path = COUNTS) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Return dense (date x topic_id) grids for daily posts and daily active creator counts."""
     df = pd.read_parquet(path)
@@ -39,6 +65,8 @@ def load_daily_grids(path: Path = COUNTS) -> tuple[pd.DataFrame, pd.DataFrame]:
 def window_sum(grid: pd.DataFrame, start: pd.Timestamp, days: int) -> np.ndarray:
     """Sum values over [start, start + days - 1] inclusive."""
     end = start + pd.Timedelta(days=days - 1)
+    if grid.empty or start > grid.index.max() or end < grid.index.min():
+        return np.zeros(grid.shape[1], dtype=np.float32)
     return grid.loc[start:end].sum(axis=0).to_numpy(dtype=np.float32)
 
 
@@ -46,7 +74,7 @@ def make_snapshot(
     posts: pd.DataFrame, creators: pd.DataFrame, as_of: str, with_target: bool = True
 ) -> pd.DataFrame:
     """Build strictly past-only features for one forecast date (+ true growth if requested)."""
-    d = pd.Timestamp(as_of)
+    d = pd.Timestamp(as_of).tz_localize(None).normalize()
     min_day = posts.index.min()
 
     last_1w = window_sum(posts, d - pd.Timedelta(days=7), 7)
@@ -56,11 +84,9 @@ def make_snapshot(
     last_12w = window_sum(posts, d - pd.Timedelta(days=84), 84) / 3.0
     last_24w = window_sum(posts, d - pd.Timedelta(days=168), 168) / 6.0
 
-    # Expanding-safe 52-week average 4-week pace (strictly past)
     avail_52 = min(364, max(28, (d - min_day).days))
     last_52w = window_sum(posts, d - pd.Timedelta(days=avail_52), avail_52) / (avail_52 / 28.0)
 
-    # 6 prior 4-week blocks for z-score & volatility (strictly past)
     blocks_24w = np.stack(
         [window_sum(posts, d - pd.Timedelta(days=28 * (k + 1)), 28) for k in range(6)],
         axis=0,
@@ -68,12 +94,10 @@ def make_snapshot(
     mean_24w = blocks_24w.mean(axis=0)
     std_24w = blocks_24w.std(axis=0)
 
-    # Daily-creator-day sums (fast proxy for creator spread vs single-creator bursts)
     c_last_4w = window_sum(creators, d - pd.Timedelta(days=28), 28)
     c_prev_4w = window_sum(creators, d - pd.Timedelta(days=56), 28)
     c_last_12w = window_sum(creators, d - pd.Timedelta(days=84), 84) / 3.0
 
-    # Same 4-week transition 1 year earlier (strictly past)
     yoy_prev_start = d - pd.Timedelta(days=393)
     if yoy_prev_start >= min_day:
         yoy_last_4w = window_sum(posts, yoy_prev_start, 28)
@@ -84,7 +108,7 @@ def make_snapshot(
 
     doy = d.day_of_year
     snap = pd.DataFrame({
-        "date": as_of,
+        "date": d.strftime("%Y-%m-%d"),
         "topic_id": posts.columns,
         "prev_4w": prev_4w,
         "last_4w": last_4w,
@@ -145,6 +169,95 @@ def predict_blend(ridge: object, gbm: lgb.LGBMRegressor, snap: pd.DataFrame) -> 
     return 0.5 * ridge.predict(snap[FEATURES]) + 0.5 * gbm.predict(snap[FEATURES])
 
 
+def save_artifact(ridge: object, gbm: lgb.LGBMRegressor, path: Path = MODEL_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump({"ridge": ridge, "gbm": gbm, "features": FEATURES, "train_end": str(TRAIN_END.date())}, path)
+
+
+def load_artifact(path: Path = MODEL_PATH) -> tuple[object, lgb.LGBMRegressor]:
+    if not path.exists():
+        posts, creators = load_daily_grids()
+        train_dates = pd.date_range("2024-06-21", TRAIN_END, freq="7D")
+        train_df = pd.concat(
+            [make_snapshot(posts, creators, d.strftime("%Y-%m-%d")) for d in train_dates],
+            ignore_index=True,
+        )
+        ridge, gbm = fit_models(train_df)
+        save_artifact(ridge, gbm, path)
+        return ridge, gbm
+    bundle = joblib.load(path)
+    return bundle["ridge"], bundle["gbm"]
+
+
+def forecast(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.DataFrame:
+    """
+    Exact Team Plan (p. 8-9) Python contract:
+        forecast(posts, as_of) -> DataFrame(['topic_id', 'label', 'growth'])
+
+    Strictly excludes `published_at >= as_of`, runs `topic_map(posts, as_of)` live on
+    whatever `posts` table is passed in (no precomputed cache on altered data), and
+    ranks active topics (`>= 10` posts in prior 8 weeks) descending by predicted growth.
+    """
+    from ml.topics.topic_mapper import topic_map
+
+    empty = pd.DataFrame(columns=["topic_id", "label", "growth"])
+    df = posts.copy() if isinstance(posts, pd.DataFrame) else pd.DataFrame(list(posts))
+    if df.empty:
+        return empty
+
+    cutoff = pd.Timestamp(as_of)
+    cutoff_utc = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+    dt_utc = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
+    df = df.loc[dt_utc.notna() & (dt_utc < cutoff_utc)].copy()
+    if df.empty:
+        return empty
+
+    # Call live topic mapper (enforces published_at < as_of and hashes titles, never post_id)
+    pairs = topic_map(df, as_of=cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    if not isinstance(pairs, pd.DataFrame):
+        pairs = pd.DataFrame(pairs)
+    if pairs.empty:
+        return empty
+
+    df["post_id"] = df["post_id"].astype(str)
+    df["date"] = pd.to_datetime(df["published_at"], utc=True).dt.tz_convert(None).dt.normalize()
+    pairs["post_id"] = pairs["post_id"].astype(str)
+    merged = pairs.merge(df[["post_id", "creator_id", "date"]], on="post_id", how="inner")
+    if merged.empty:
+        return empty
+
+    daily = (
+        merged.groupby(["topic_id", "date"], as_index=False)
+        .agg(posts=("post_id", "count"), creators=("creator_id", "nunique"))
+    )
+    labels = _load_topic_labels()
+    all_topics = sorted(labels.keys())
+    end_day = cutoff_utc.tz_convert(None).normalize() - pd.Timedelta(days=1)
+    start_day = min(daily["date"].min(), end_day - pd.Timedelta(days=56))
+    full_days = pd.date_range(start_day, end_day, freq="D")
+
+    p_grid = (
+        daily.pivot_table(index="date", columns="topic_id", values="posts", aggfunc="sum", fill_value=0)
+        .reindex(index=full_days, columns=all_topics, fill_value=0)
+    )
+    c_grid = (
+        daily.pivot_table(index="date", columns="topic_id", values="creators", aggfunc="sum", fill_value=0)
+        .reindex(index=full_days, columns=all_topics, fill_value=0)
+    )
+
+    snap = make_snapshot(p_grid, c_grid, cutoff_utc.tz_convert(None).normalize().strftime("%Y-%m-%d"), with_target=False)
+    if snap.empty:
+        return empty
+
+    ridge, gbm = load_artifact()
+    snap["growth"] = np.exp(predict_blend(ridge, gbm, snap)).astype(np.float64)
+    snap["label"] = snap["topic_id"].map(labels).fillna("")
+    return (
+        snap.sort_values(["growth", "topic_id"], ascending=[False, True])[["topic_id", "label", "growth"]]
+        .reset_index(drop=True)
+    )
+
+
 def score_top10(snap: pd.DataFrame, score_col: str) -> int:
     picks = (
         snap.sort_values([score_col, "topic_id"], ascending=[False, True])
@@ -155,26 +268,6 @@ def score_top10(snap: pd.DataFrame, score_col: str) -> int:
     return sum(t in winners for t in picks)
 
 
-def forecast_trends(as_of: str, counts_path: Path = COUNTS, top_n: int = 10) -> pd.DataFrame:
-    """Reusable helper for planner/UI: train strictly before as_of and rank topics."""
-    posts, creators = load_daily_grids(counts_path)
-    cut = pd.Timestamp(as_of) - pd.Timedelta(days=28)
-    train_dates = pd.date_range("2024-06-21", cut, freq="7D")
-    train_df = pd.concat(
-        [make_snapshot(posts, creators, d.strftime("%Y-%m-%d")) for d in train_dates],
-        ignore_index=True,
-    )
-    ridge, gbm = fit_models(train_df)
-    snap = make_snapshot(posts, creators, as_of, with_target=False)
-    snap["pred_log_growth"] = predict_blend(ridge, gbm, snap)
-    snap["pred_growth"] = np.exp(snap["pred_log_growth"])
-    return (
-        snap.sort_values(["pred_log_growth", "topic_id"], ascending=[False, True])
-        .head(top_n)[["topic_id", "last_4w", "prev_4w", "momentum", "pred_growth"]]
-        .reset_index(drop=True)
-    )
-
-
 def main():
     posts, creators = load_daily_grids()
     train_dates = pd.date_range("2024-06-21", TRAIN_END, freq="7D")
@@ -183,6 +276,7 @@ def main():
         ignore_index=True,
     )
     ridge, gbm = fit_models(train_df)
+    save_artifact(ridge, gbm)
     tune_snaps = [make_snapshot(posts, creators, d) for d in TUNE_DATES]
 
     rand_avg = sum(10.0 * int(s["is_winner"].sum()) / len(s) for s in tune_snaps) / len(tune_snaps)
@@ -192,7 +286,8 @@ def main():
         s["pred_blend"] = 0.5 * s["pred_ridge"] + 0.5 * s["pred_lgbm"]
 
     print(f"Loaded: {posts.shape[0]} days x {posts.shape[1]} topics | "
-          f"Train: {len(train_dates)} dates ({len(train_df):,} rows, <= {TRAIN_END.date()})\n")
+          f"Train: {len(train_dates)} dates ({len(train_df):,} rows, <= {TRAIN_END.date()})")
+    print(f"Saved frozen artifact: {MODEL_PATH} ({MODEL_PATH.stat().st_size / 1024:.1f} KB)\n")
     print("=== Official 5 Tuning Dates (2026-08-07 -> 2026-09-04, hits/10) ===")
     print(f"{'Random (PS baseline)':<24} avg = {rand_avg:.2f} / 10")
     for col, label in [
@@ -203,15 +298,6 @@ def main():
     ]:
         hits = [score_top10(s, col) for s in tune_snaps]
         print(f"{label:<24} avg = {sum(hits)/len(hits):.2f} / 10   {hits}")
-
-    # Show top 5 picks on the latest tuning date for readability
-    topics_meta = pd.read_csv(ROOT / "ml" / "topics" / "topics.csv").set_index("topic_id")
-    last = tune_snaps[-1].sort_values(["pred_blend", "topic_id"], ascending=[False, True]).head(5).copy()
-    last["label"] = topics_meta.loc[last["topic_id"], "label"].values
-    last["pred_growth"] = np.exp(last["pred_blend"])
-    print(f"\nSample top 5 picks on {TUNE_DATES[-1]}:")
-    print(last[["topic_id", "label", "last_4w", "pred_growth", "true_growth", "is_winner"]]
-          .to_string(index=False))
 
 
 if __name__ == "__main__":
