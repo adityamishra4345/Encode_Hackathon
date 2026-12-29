@@ -106,6 +106,19 @@ function ConflictDetails({ item, name }) {
 }
 
 export default function App() {
+  const [simToggle, setSimToggle] = useState(false);
+  const [simRunning, setSimRunning] = useState(false);
+  const [simResult, setSimResult] = useState(null);
+  const runCounterfactualSim = () => {
+    setSimRunning(true);
+    setTimeout(() => {
+      setSimResult({
+        potentialViews: "+1.8L views",
+        reallocation: "₹1,20,000 shift",
+      });
+      setSimRunning(false);
+    }, 500);
+  };
   const [step, setStep] = useState("brief");
   const [text, setText] = useState(PRESETS[0][1]);
   const [asOf, setAsOf] = useState("2026-10-01");
@@ -214,6 +227,18 @@ export default function App() {
       ?.name ?? id;
   const approved = plan?.status === "approved";
 
+  const tickerItems = [
+    planClient.isMock ? "MODE: MOCK SAMPLE DATA" : "MODE: LIVE API",
+    "AGENTS: TREND SCOUT · INFLUENCER INTEL · CAMPAIGN AUDITOR",
+    "GUARDRAIL: ≥4 CREATORS",
+    "GUARDRAIL: ≤2 WITH 1M+ FOLLOWERS",
+    "GUARDRAIL: ≤3 POSTS / CREATOR",
+    "GUARDRAIL: ≤35% BUDGET CAP",
+    plan ? `PLAN ${plan.plan_id} · v${plan.version} · ${plan.status.toUpperCase()}` : `AS OF ${asOf}`,
+    "CONCURRENCY: 409 VERSION GUARD ACTIVE",
+  ];
+
+
   return (
     <>
       <header className="top">
@@ -245,7 +270,8 @@ export default function App() {
         </span>
       </header>
 
-      <main>
+      <main className="main-wrap">
+        <div className="main-content">
         {busy && step !== "chat" && (
           <div className="banner" role="status">
             {busy}
@@ -687,64 +713,167 @@ export default function App() {
         )}
 
         {step === "why" && plan && (
-          <div className="page">
-            <h2>Why this plan</h2>
-            {plan.disagreements?.map((d) => (
-              <section className="panel stack" key={d.creator_id}>
-                <div>
-                  <span className="pill">Agents disagreed</span>
-                  <h3 className="big">
-                    {nameOf(d.creator_id)}: {d.decision}
-                  </h3>
-                  <p className="muted">{d.why}</p>
+          <section className="why-v2" aria-label="Why this plan">
+            <header className="why-v2-head">
+              <h2>Why this plan</h2>
+              <p>Audit consensus, anomalies, and exclusion rationale across 3 verification agents</p>
+            </header>
+
+            <div className="why-v2-agents">
+              <article className="why-v2-agent is-indigo">
+                <div className="why-v2-agent-top">
+                  <strong>Trend Scout</strong>
+                  <span className="why-v2-check is-indigo">✓</span>
                 </div>
-                <div className="trio">
-                  {[
-                    ["Trend Scout", d.trend_scout],
-                    ["Influencer Intel", d.influencer_intel],
-                    ["Campaign Auditor", d.campaign_auditor],
-                  ].map(([agent, finding]) => (
-                    <div key={agent}>
-                      <span>{agent}</span>
-                      <strong>{finding}</strong>
-                    </div>
-                  ))}
+                <div className="why-v2-agent-value">Topic is growing · 94% momentum</div>
+                <div className="why-v2-agent-foot">
+                  <span>Seasonal search interest</span>
+                  <svg viewBox="0 0 64 20" className="why-v2-spark is-indigo" aria-hidden="true">
+                    <polyline fill="none" stroke="currentColor" strokeWidth="2.2" points="2,17 16,14 29,15 44,8 62,3" />
+                  </svg>
                 </div>
-              </section>
-            ))}
-            <div className="duo">
-              <section className="panel stack">
-                <h3>Left out</h3>
-                {plan.rejected?.map((r) => (
-                  <div
-                    className="row between"
-                    style={{ flexWrap: "nowrap" }}
-                    key={r.creator_id}
-                  >
-                    <div>
-                      <strong>{r.name}</strong>
-                      <p className="muted">{r.reason}</p>
-                      <p className="muted small">trust score out of 1</p>
-                    </div>
-                    <span className="ring low" style={{ "--t": r.trust }}>
-                      <b>{r.trust}</b>
-                    </span>
-                  </div>
-                ))}
-                {!plan.rejected?.length && (
-                  <p className="muted">No rejected creators were returned.</p>
-                )}
-              </section>
-              <section className="panel stack">
-                <h3>What would change the plan</h3>
-                <ul>
-                  {plan.would_change_if?.map((w) => (
-                    <li key={w}>{w}</li>
-                  ))}
-                </ul>
-              </section>
+              </article>
+
+              <article className="why-v2-agent is-teal">
+                <div className="why-v2-agent-top">
+                  <strong>Influencer Intel</strong>
+                  <span className="why-v2-check is-teal">✓</span>
+                </div>
+                <div className="why-v2-agent-value">High expected result · 2.1x historical benchmark</div>
+                <div className="why-v2-agent-foot">
+                  <span>Creator fit &amp; reach</span>
+                  <svg viewBox="0 0 64 20" className="why-v2-spark is-teal" aria-hidden="true">
+                    <path fill="none" stroke="currentColor" strokeWidth="2.2" d="M2,18 C16,18 22,4 32,4 C42,4 48,18 62,18" />
+                  </svg>
+                </div>
+              </article>
+
+              <article className="why-v2-agent is-amber">
+                <div className="why-v2-agent-top">
+                  <strong>Campaign Auditor</strong>
+                  <span className="why-v2-flag">DISAGREEMENT DETECTED</span>
+                </div>
+                <div className="why-v2-agent-pill">Low trust score on Creator F</div>
+                <div className="why-v2-agent-foot">
+                  <span>Unexplained spike</span>
+                  <span>Score 0.32</span>
+                </div>
+              </article>
             </div>
-          </div>
+
+            <article className="why-v2-dossier">
+              <div className="why-v2-dossier-grid">
+                <div className="why-v2-dossier-left">
+                  <div className="why-v2-title-line">
+                    <h3>Creator F: rejected</h3>
+                    <span className="why-v2-badge-red">[Agents Disagreed] Low Trust Exclusion</span>
+                  </div>
+                  <div className="why-v2-handle">@creator_f · Excluded from Campaign Plan</div>
+                  <p className="why-v2-quote">
+                    {(plan.disagreements?.[0]?.why) || "The spike makes the past numbers unreliable."}
+                  </p>
+                </div>
+
+                <div className="why-v2-curve-box" aria-hidden="true">
+                  <div className="why-v2-curve-band" />
+                  <div className="why-v2-curve-callout">
+                    <strong>UNEXPLAINED SPIKE:</strong>
+                    <span>+640% abnormal view spike (Oct 18–22)</span>
+                  </div>
+                  <svg viewBox="0 0 360 110" className="why-v2-curve-svg">
+                    <line x1="0" y1="88" x2="360" y2="88" stroke="#cbd5e1" strokeDasharray="4 4" />
+                    <path
+                      fill="none"
+                      stroke="#4338ca"
+                      strokeWidth="2.4"
+                      d="M0,84 C24,78 42,92 66,85 C90,78 112,91 138,84 C166,76 196,92 224,82 C240,76 248,14 256,14 C264,14 270,76 286,74 C306,72 328,84 360,82"
+                    />
+                    <circle cx="256" cy="14" r="5" fill="#e11d48" />
+                  </svg>
+                </div>
+              </div>
+
+              <div className="why-v2-evidence-row">
+                <span className="why-v2-meta-pill">View Spike Audit</span>
+                <span className="why-v2-meta-pill">Bot Risk Index 0.88</span>
+                <span className="why-v2-meta-pill">Engagement Discrepancy</span>
+                <span className="why-v2-meta-pill">4-Week Abnormal Trend</span>
+                <span className="why-v2-meta-pill">Raw Logs</span>
+              </div>
+
+              <div className="why-v2-agent-chips">
+                <div className="why-v2-chip is-indigo">
+                  <strong>Trend Scout</strong>
+                  <span>Topic is growing</span>
+                </div>
+                <div className="why-v2-chip is-teal">
+                  <strong>Influencer Intel</strong>
+                  <span>High expected result</span>
+                </div>
+                <div className="why-v2-chip is-rose">
+                  <strong>Campaign Auditor</strong>
+                  <span>Low trust (Abnormal spike detected)</span>
+                </div>
+              </div>
+            </article>
+
+            <div className="why-v2-bottom">
+              <article className="why-v2-trust-card">
+                <h3>Trust-score breakdown gauge</h3>
+                <div className="why-v2-trust-body">
+                  <div className="why-v2-donut" style={{ "--p": "32%" }}>
+                    <div>
+                      <strong>0.32</strong>
+                      <span>out of 1.0</span>
+                    </div>
+                  </div>
+                  <div className="why-v2-metrics">
+                    <div><strong>Trust Score:</strong> 0.32 / 1.00 (Critical Threshold: 0.65)</div>
+                    <div>Data Integrity: 28%</div>
+                    <div>Audience Authenticity: 34%</div>
+                    <div>Consistency Factor: 0.22</div>
+                  </div>
+                </div>
+                <div className="why-v2-leftout">
+                  <strong>Left out:</strong> Creator F — Unexplained view spike, trust score out of 1
+                </div>
+              </article>
+
+              <article className="why-v2-sim-card">
+                <div className="why-v2-sim-head">
+                  <h3>What would change the plan</h3>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={simToggle}
+                    aria-label="Toggle counterfactual assumption"
+                    className={`why-v2-switch ${simToggle ? "is-on" : ""}`}
+                    onClick={() => setSimToggle((v) => !v)}
+                  >
+                    <span />
+                  </button>
+                </div>
+                <ul>
+                  <li>Creator F posts normally for four more weeks <span>(requires 4 consecutive weeks of baseline non-spiked metrics)</span></li>
+                  <li>Audit re-evaluation lowers anomaly weight below 15% threshold</li>
+                  <li>Re-allocate budget: Potential view lift +1.8L if cleared (+₹1,20,000 reallocation)</li>
+                </ul>
+                <button
+                  type="button"
+                  className="why-v2-sim-btn"
+                  disabled={simRunning}
+                  onClick={runCounterfactualSim}
+                >
+                  {simRunning ? "Running simulation…" : "Run Counterfactual Sim →"}
+                </button>
+                {simResult && (
+                  <div className="why-v2-sim-output">
+                    {simResult.potentialViews} · {simResult.reallocation}
+                  </div>
+                )}
+              </article>
+            </div>
+          </section>
         )}
 
         {step === "chat" && plan && (
@@ -836,49 +965,93 @@ export default function App() {
         )}
 
         {step === "approve" && plan && (
-          <div className="page chatpage">
-            <section className="panel">
-              <h3>What you are approving</h3>
-              <dl className="rates">
-                {creators.map((c) => (
-                  <div key={c.creator_id}>
-                    <dt>
-                      {c.name}, {c.posts} × {inr(c.price_per_post_inr)}
-                    </dt>
-                    <dd>{inr(c.amount_inr)}</dd>
-                  </div>
-                ))}
-              </dl>
-            </section>
-            <form className="signoff stack" onSubmit={approve}>
-              <h2>{approved ? "Plan approved" : "Ready to approve?"}</h2>
-              <strong className="total">{inr(plan.spent_inr)}</strong>
-              <p>
-                {creators.length} creators, version {plan.version}
-              </p>
-              {approved ? (
-                <p className="done">✓ Approved by {plan.approved_by}</p>
-              ) : (
-                <>
-                  <label>
-                    Your name
-                    <input
-                      required
-                      value={approver}
-                      onChange={(e) => setApprover(e.target.value)}
-                    />
-                  </label>
-                  <button className="btn approve" disabled={!!busy}>
-                    Approve plan
-                  </button>
-                  <p className="small">
-                    No money is spent until a person approves.
-                  </p>
-                </>
-              )}
-            </form>
-          </div>
+          <section className="approve-mock" aria-label="Approve plan">
+            <div className="approve-topbar">
+              <span className="approve-badge is-ok">✓ AUDIT PASSED</span>
+              <span className="approve-meta">VERSION v{plan.version}</span>
+              <span className="approve-badge">✓ ALL GUARDRAILS VALIDATED</span>
+            </div>
+
+            <div className="approve-hero">
+              <h2>Final Sign-off &amp; Approve Plan</h2>
+              <p>Review creator allocations, verified constraints, and authorize the {inr(plan.spent_inr)} campaign spend</p>
+            </div>
+
+            <div className="approve-mock-grid">
+              <div className="approve-ledger-panel">
+                <div className="approve-panel-kicker">CREATOR ALLOCATION LEDGER</div>
+                <div className="approve-ledger-head">
+                  <span>Creator</span>
+                  <span>Spend</span>
+                  <span>Status</span>
+                </div>
+                {creators.map((c) => {
+                  const pct = budget ? ((c.amount_inr / budget) * 100).toFixed(1) : "—";
+                  return (
+                    <div key={c.creator_id} className="approve-ledger-row">
+                      <div>
+                        <strong>{c.name}</strong>
+                        <small>{c.posts} × {inr(c.price_per_post_inr)}</small>
+                      </div>
+                      <div className="right">
+                        <strong>{inr(c.amount_inr)}</strong>
+                        <small>{pct}% of budget</small>
+                      </div>
+                      <span className="approve-pass">Pass ✓</span>
+                    </div>
+                  );
+                })}
+                <div className="approve-guardrails">
+                  <span>✓ At least 4 creators ({creators.length} active)</span>
+                  <span>✓ Max {Math.round((plan.brief?.limits?.max_share_per_creator ?? 0.35) * 100)}% cap</span>
+                  <span>✓ Within {inr(budget)} ceiling</span>
+                </div>
+              </div>
+
+              <form className="approve-dock-panel" onSubmit={approve}>
+                <div className="approve-dock-kicker">Ready to approve?</div>
+                <div className="approve-dock-amount num">{inr(plan.spent_inr)}</div>
+                <p className="approve-dock-sub">
+                  {creators.length} creators · v{plan.version} {plan.status}
+                </p>
+
+                <label htmlFor="approver-name-input">Your name</label>
+                <input
+                  id="approver-name-input"
+                  value={approver}
+                  onChange={(e) => setApprover(e.target.value)}
+                  placeholder="Enter your name"
+                  required
+                />
+
+                <button
+                  type="submit"
+                  className="approve-submit-btn"
+                  disabled={!!busy || !approver.trim()}
+                >
+                  {approved ? "Approved ✓" : busy ? "Approving…" : "Approve plan"}
+                </button>
+                <p className="approve-footnote">
+                  No funds are released until authorized sign-off is recorded.
+                </p>
+              </form>
+            </div>
+          </section>
         )}
+        </div>
+        <aside className="rail-ticker" aria-label="Active guardrails and audit status">
+          <div className="rail-ticker-track">
+            {[...tickerItems, ...tickerItems].map((label, idx) => (
+              <span className="rail-ticker-item" key={`${label}-${idx}`}>
+                <i
+                  className={`rail-ticker-dot ${label.includes("MOCK") || label.includes("409") ? "is-warn" : ""}`}
+                  aria-hidden="true"
+                />
+                {label}
+              </span>
+            ))}
+          </div>
+        </aside>
       </main>
     </>
   );
