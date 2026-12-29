@@ -7,11 +7,11 @@ Everything needed to run, integrate, and verify Member 1's ML pipeline (`26 / 50
 | File | What it does |
 | --- | --- |
 | `prepare.py` | Cleans raw CSVs into `data/processed/posts.parquet` & `creators.parquet`; provides `filter_allowed_views()` (7-day lag) & `price_per_post_inr()`. |
-| `topics/` | Frozen 124-topic offline MiniLM matcher (`topic_map(posts, as_of)`). See [topics/README.md](./topics/README.md). |
+| `topics/` | Frozen 124-topic offline MiniLM matcher with `TOP_K = 3` (`MARGIN = 0.08`) + deterministic guardrails (`topic_map(posts, as_of)`). See [topics/README.md](./topics/README.md). |
 | `build_trend_data.py` | Tags `train_seen + tuning_seen` (`< 2026-10-02`) once into `data/processed/topic_counts_pretest.parquet` for fast Trend Scout tuning. |
 | `trend.py` | **Trend Scout v1** (Ridge + LightGBM 50/50 blend, 15 past-only features) + live `forecast(posts, as_of)` contract. |
 | `influencer.py` | **Influencer Intel v1** (CPU-only 2-seed LightGBM L1 + quantile `q10/q90` + CQR) + live `predict_creators` / `predict_posts` contracts. |
-| `artifacts/` | Frozen trained models (`trend_model.joblib` `226.5 KB`, `influencer_models.joblib` `17.60 MB`). Zero raw YouTube data. |
+| `artifacts/` | Frozen trained models (`trend_model.joblib` `225.9 KB`, `influencer_models.joblib` `17.60 MB`). Zero raw YouTube data. |
 | `verify_contracts.py` | 5-suite automated audit checking schemas, future cutoffs, 7-day lag, altered data, zero `followers` use, and determinism. |
 | `requirements.txt` | Pinned CPU package versions for `ml/` (install `topics/requirements.txt` as well for `topic_map` / `forecast` GPU support). |
 | `DAY_7_ML_SUMMARY.md` | Short tuning summary ready for the Day 7 one-pager. |
@@ -44,7 +44,7 @@ Every function drops `published_at >= as_of`, computes dynamically on whatever `
 
 | Function | Exact Return Columns | Notes |
 | --- | --- | --- |
-| `ml.topics.topic_mapper.topic_map(posts, as_of)` | `post_id`, `topic_id` | Offline MiniLM (`rev e8f8c211...`). |
+| `ml.topics.topic_mapper.topic_map(posts, as_of)` | `post_id`, `topic_id` | Offline MiniLM (`rev e8f8c211...`), `TOP_K = 3`, `MARGIN = 0.08`, emoji/FF-BGMI/NFL-Soccer guardrails. |
 | `ml.trend.forecast(posts, as_of)` | `topic_id`, `label`, `growth` | Calls `topic_map` live; active topics (`>= 10` posts in prior 8w), sorted desc. |
 | `ml.influencer.predict_creators(posts, as_of)` | `creator_id`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | History-only (`70` feats), strict `<= as_of - 7d` view lag, no future title/duration. |
 | `ml.influencer.predict_posts(posts, as_of)` | `post_id`, `creator_id`, `published_at`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | Post-level (`119` feats), strict `<= t_i - 7d` view lag. |
@@ -53,7 +53,7 @@ Every function drops `published_at >= as_of`, computes dynamically on whatever `
 
 ## 4. Verified Tuning Scores (Pre-Freeze Reference)
 
-- **Trend Scout (`4 pts`, 5 tuning dates `2026-08-07` → `09-04`):** **`5.40 / 10`** (`[4, 8, 5, 5, 5]`) vs. Random `2.02` & Momentum `0.20` *(54-week CV inside `train`: `5.52 / 10`, never below `3 / 10`)*.
+- **Trend Scout (`4 pts`, 5 tuning dates `2026-08-07` → `09-04`):** **`6.00 / 10`** (`[8, 7, 6, 3, 6]`; Ridge `5.80`, LightGBM `6.00`) vs. Random `2.02` & Momentum `0.80` *(1-year CV inside `train`: **`5.89 / 10`** across 54 weekly dates, **`6.50 / 10`** across 14 independent months, **`50 / 50 (100.0%)`** rolling 5-week windows beating both baselines, `avg 5.868`, `min 4.20`, `max 8.00`)*.
 - **Influencer Intel (`22 pts`, 1,000-creator bootstrap 95% CIs):**
   - `predict_creators` (`70` feats): seen **`0.9310`** (base `0.9806`, CI `[+0.0398, +0.0603]`), unseen **`1.0544`** (base `1.1038`, CI `[+0.0221, +0.0674]`), 80% range seen **`79.09%`** (`w=2.8620`, `-5.2%`), unseen **`83.63%`** (base failed `73.39%`).
   - `predict_posts` (`119` feats): seen **`0.8730`** (base `0.9806`, CI `[+0.0887, +0.1298]`), unseen **`1.0276`** (base `1.1038`, CI `[+0.0509, +0.1126]`), 80% range seen **`79.03%`** (`w=2.6845`, `-11.0%`), unseen **`82.33%`**.
