@@ -189,6 +189,33 @@ def load_artifact(path: Path = MODEL_PATH) -> tuple[object, lgb.LGBMRegressor]:
     return bundle["ridge"], bundle["gbm"]
 
 
+def _sanitize_titles_for_topic_map(posts: pd.DataFrame | Iterable[dict[str, Any]]) -> Any:
+    """Replace None/NaN/pd.NA titles with empty strings before calling frozen topic_map."""
+    if isinstance(posts, pd.DataFrame):
+        if "title" in posts.columns and posts["title"].isna().any():
+            out = posts.copy()
+            out["title"] = out["title"].fillna("").astype(str)
+            return out
+        return posts
+    rows = []
+    for row in posts:
+        r = dict(row)
+        t = r.get("title")
+        if t is None or (isinstance(t, (float, np.floating)) and math.isnan(t)) or pd.isna(t):
+            r["title"] = ""
+        else:
+            r["title"] = str(t)
+        rows.append(r)
+    return rows
+
+
+def topic_map(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any = None, enable_content_cache: bool = False) -> Any:
+    """Re-export of `ml.topics.topic_mapper.topic_map` for `backend/bridge/app.py` (with NaN-title safety)."""
+    from ml.topics.topic_mapper import topic_map as _tm
+
+    return _tm(_sanitize_titles_for_topic_map(posts), as_of=as_of, enable_content_cache=enable_content_cache)
+
+
 def forecast(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.DataFrame:
     """
     Exact Team Plan (p. 8-9) Python contract:
@@ -198,8 +225,6 @@ def forecast(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.D
     whatever `posts` table is passed in (no precomputed cache on altered data), and
     ranks active topics (`>= 10` posts in prior 8 weeks) descending by predicted growth.
     """
-    from ml.topics.topic_mapper import topic_map
-
     empty = pd.DataFrame(columns=["topic_id", "label", "growth"])
     df = posts.copy() if isinstance(posts, pd.DataFrame) else pd.DataFrame(list(posts))
     if df.empty:
@@ -211,6 +236,11 @@ def forecast(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.D
     df = df.loc[dt_utc.notna() & (dt_utc < cutoff_utc)].copy()
     if df.empty:
         return empty
+
+    if "title" in df.columns:
+        df["title"] = df["title"].fillna("").astype(str)
+    else:
+        df["title"] = ""
 
     # Call live topic mapper (enforces published_at < as_of and hashes titles, never post_id)
     pairs = topic_map(df, as_of=cutoff_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -250,7 +280,8 @@ def forecast(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any) -> pd.D
         return empty
 
     ridge, gbm = load_artifact()
-    snap["growth"] = np.exp(predict_blend(ridge, gbm, snap)).astype(np.float64)
+    raw_log_growth = np.nan_to_num(predict_blend(ridge, gbm, snap), nan=0.0, posinf=20.0, neginf=-20.0)
+    snap["growth"] = np.exp(np.clip(raw_log_growth, -20.0, 20.0)).astype(np.float64)
     snap["label"] = snap["topic_id"].map(labels).fillna("")
     return (
         snap.sort_values(["growth", "topic_id"], ascending=[False, True])[["topic_id", "label", "growth"]]
