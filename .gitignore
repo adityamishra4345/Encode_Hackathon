@@ -10,5 +10,5 @@ data/splits/
 data/processed/
 *.zip
 
-# Contains raw YouTube video titles (regenerated locally by ml/topics/build_seeds.py)
+# Contains raw YouTube video titles (regenerated locally by ml/topics/build_topics.py --stage seeds)
 ml/topics/topic_seeds.json
