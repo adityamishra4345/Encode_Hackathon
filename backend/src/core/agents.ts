@@ -58,10 +58,13 @@ async function callBridge<T>(
   body: unknown,
   schema: z.ZodType<T>
 ): Promise<T> {
+  const baseUrl = bridgeUrl.replace(/\/+$/, "");
+  const timeoutMs = Number(process.env.BRIDGE_TIMEOUT_MS ?? 120_000);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 45_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
   try {
-    const res = await fetch(`${bridgeUrl}${endpoint}`, {
+    const res = await fetch(`${baseUrl}${endpoint}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -72,6 +75,13 @@ async function callBridge<T>(
     }
     const json = await res.json();
     return schema.parse(json);
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(
+        `Bridge ${endpoint} timed out after ${timeoutMs}ms. Ensure uvicorn is running on ${baseUrl}.`
+      );
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }

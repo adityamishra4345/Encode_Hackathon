@@ -54,8 +54,19 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
 
   const app = Fastify({ logger: false });
 
+  const allowedOrigins = (
+    process.env.FRONTEND_ORIGIN ??
+    process.env.CORS_ORIGIN ??
+    "http://localhost:5173,http://127.0.0.1:5173"
+  )
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   await app.register(cors, {
-    origin: process.env.FRONTEND_ORIGIN ?? "http://localhost:5173",
+    origin: allowedOrigins,
+    methods: ["GET", "POST", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   });
 
   app.setErrorHandler((err, _req, reply) => {
@@ -78,6 +89,21 @@ export async function buildApp(ctx: AppContext): Promise<FastifyInstance> {
 
   app.get("/api/v1/health", async () => {
     return { status: "ok" };
+  });
+
+  app.get("/api/v1/meta", async () => {
+    return {
+      creators_count: ctx.creators.length,
+      posts_count: ctx.posts.length,
+      use_stubs: ctx.useStubs,
+      eval_dates: [
+        "2026-10-02",
+        "2026-10-09",
+        "2026-10-16",
+        "2026-10-23",
+        "2026-10-30",
+      ],
+    };
   });
 
   app.post("/api/v1/briefs/parse", async (req, reply) => {

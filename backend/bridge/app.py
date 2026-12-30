@@ -1,147 +1,164 @@
-"""
-Thin FastAPI bridge (Section 4).
-Converts JSON rows from TypeScript into pandas DataFrames, calls the Python
-ml/ and auditor/ functions, and returns JSON rows. Contains no business logic.
-"""
-
 from __future__ import annotations
 
 import math
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-# Ensure repository root (containing ml/ and auditor/) is importable
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+# Ensure repo root (Encode_Hackathon/) is on sys.path even when launched from backend/
+REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
 
-app = FastAPI(title="Spend It Right Python Bridge")
+# Loaded during startup lifespan
+_modules: dict[str, Any] = {}
 
 
-class BridgeRequest(BaseModel):
-    posts: List[Dict[str, Any]]
+def _load_modules() -> None:
+    if _modules:
+        return
+
+    import auditor
+    import ml.influencer as ml_influencer
+    import ml.trend as ml_trend
+
+    # Handle both ml.trend.topic_map and ml.topics.topic_mapper.topic_map
+    if hasattr(ml_trend, "topic_map"):
+        topic_map_fn = ml_trend.topic_map
+    else:
+        from ml.topics.topic_mapper import topic_map as topic_map_fn
+
+    # Pre-warm MiniLM sentence-transformer matcher so first request doesn't time out
+    try:
+        from ml.topics.topic_mapper import _get_matcher
+
+        _get_matcher()
+    except Exception as exc:
+        print(f"[bridge] Warning: topic matcher pre-warm skipped: {exc}")
+
+    _modules["predict_creators"] = ml_influencer.predict_creators
+    _modules["forecast"] = ml_trend.forecast
+    _modules["topic_map"] = topic_map_fn
+    _modules["audit"] = auditor.audit
+    _modules["fit"] = auditor.fit
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _load_modules()
+    yield
+
+
+app = FastAPI(title="Spend It Right ML & Auditor Bridge", lifespan=lifespan)
+
+
+class SnapshotRequest(BaseModel):
     as_of: str
+    posts: list[dict[str, Any]]
 
 
 class FitRequest(BaseModel):
-    posts: List[Dict[str, Any]]
     as_of: str
-    brief: Dict[str, Any]
+    brief: dict[str, Any]
+    posts: list[dict[str, Any]]
 
 
-def _posts_to_df(posts: List[Dict[str, Any]]) -> pd.DataFrame:
+def _to_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
     columns = ["post_id", "creator_id", "published_at", "title", "views", "collected_at"]
-    if not posts:
-        df = pd.DataFrame(columns=columns)
-    else:
-        df = pd.DataFrame(posts)
-        for col in columns:
-            if col not in df.columns:
-                df[col] = None
-
-    df["post_id"] = df["post_id"].astype(str)
-    df["creator_id"] = df["creator_id"].astype(str)
-    df["published_at"] = pd.to_datetime(df["published_at"], errors="coerce")
-    df["collected_at"] = pd.to_datetime(df["collected_at"], errors="coerce")
-    # Missing views sent as null become float NaN
+    if not rows:
+        return pd.DataFrame(columns=columns)
+    df = pd.DataFrame(rows)
+    for col in columns:
+        if col not in df.columns:
+            df[col] = np.nan if col == "views" else None
     df["views"] = pd.to_numeric(df["views"], errors="coerce").astype("float64")
-    return df
+    return df[columns]
 
 
-def _to_json_safe(value: Any) -> Any:
-    if value is None:
+def _sanitize(obj: Any) -> Any:
+    """Ensure all numbers are finite Python natives so FastAPI & Zod never crash."""
+    if isinstance(obj, dict):
+        return {k: _sanitize(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize(v) for v in obj]
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.floating, float)):
+        val = float(obj)
+        return 0.0 if (math.isnan(val) or math.isinf(val)) else val
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    if obj is pd.NA:
         return None
-    if isinstance(value, (np.floating, float)):
-        return None if (math.isnan(value) or math.isinf(value)) else float(value)
-    if isinstance(value, (np.integer, int)):
-        return int(value)
-    if isinstance(value, (np.bool_, bool)):
-        return bool(value)
-    if isinstance(value, pd.Timestamp):
-        return value.strftime("%Y-%m-%d")
-    if isinstance(value, list):
-        return [_to_json_safe(v) for v in value]
-    if isinstance(value, dict):
-        return {str(k): _to_json_safe(v) for k, v in value.items()}
-    return value
+    return obj
 
 
-def _normalize_output(result: Any) -> List[Dict[str, Any]]:
-    if isinstance(result, pd.DataFrame):
-        records = result.to_dict(orient="records")
-    elif isinstance(result, list):
-        records = result
+def _result_to_records(res: Any) -> list[dict[str, Any]]:
+    if isinstance(res, pd.DataFrame):
+        records = res.to_dict(orient="records")
+    elif isinstance(res, list):
+        records = res
     else:
-        raise ValueError(f"Expected DataFrame or list from agent, got {type(result).__name__}")
-    return [_to_json_safe(row) for row in records]
+        raise ValueError(f"Unexpected return type from agent: {type(res)}")
+    return _sanitize(records)
 
 
 @app.get("/health")
-def health() -> Dict[str, str]:
+def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @app.post("/predict")
-def predict(req: BridgeRequest) -> List[Dict[str, Any]]:
+def predict(req: SnapshotRequest) -> list[dict[str, Any]]:
     try:
-        from ml.influencer import predict_creators
-
-        df = _posts_to_df(req.posts)
-        out = predict_creators(df, req.as_of)
-        return _normalize_output(out)
+        df = _to_dataframe(req.posts)
+        out = _modules["predict_creators"](df, req.as_of)
+        return _result_to_records(out)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"/predict failed: {exc}") from exc
 
 
 @app.post("/forecast")
-def forecast(req: BridgeRequest) -> List[Dict[str, Any]]:
+def forecast(req: SnapshotRequest) -> list[dict[str, Any]]:
     try:
-        from ml.trend import forecast as run_forecast
-
-        df = _posts_to_df(req.posts)
-        out = run_forecast(df, req.as_of)
-        return _normalize_output(out)
+        df = _to_dataframe(req.posts)
+        out = _modules["forecast"](df, req.as_of)
+        return _result_to_records(out)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"/forecast failed: {exc}") from exc
 
 
 @app.post("/topic-map")
-def topic_map(req: BridgeRequest) -> List[Dict[str, Any]]:
+def topic_map(req: SnapshotRequest) -> list[dict[str, Any]]:
     try:
-        from ml.trend import topic_map as run_topic_map
-
-        df = _posts_to_df(req.posts)
-        out = run_topic_map(df, req.as_of)
-        return _normalize_output(out)
+        df = _to_dataframe(req.posts)
+        out = _modules["topic_map"](df, req.as_of)
+        return _result_to_records(out)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"/topic-map failed: {exc}") from exc
 
 
 @app.post("/audit")
-def audit(req: BridgeRequest) -> List[Dict[str, Any]]:
+def audit(req: SnapshotRequest) -> list[dict[str, Any]]:
     try:
-        from auditor import audit as run_audit
-
-        df = _posts_to_df(req.posts)
-        out = run_audit(df, req.as_of)
-        return _normalize_output(out)
+        df = _to_dataframe(req.posts)
+        out = _modules["audit"](df, req.as_of)
+        return _result_to_records(out)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"/audit failed: {exc}") from exc
 
 
 @app.post("/fit")
-def fit(req: FitRequest) -> List[Dict[str, Any]]:
+def fit(req: FitRequest) -> list[dict[str, Any]]:
     try:
-        from auditor import fit as run_fit
-
-        df = _posts_to_df(req.posts)
-        out = run_fit(df, req.brief, req.as_of)
-        return _normalize_output(out)
+        df = _to_dataframe(req.posts)
+        out = _modules["fit"](df, req.brief, req.as_of)
+        return _result_to_records(out)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"/fit failed: {exc}") from exc
