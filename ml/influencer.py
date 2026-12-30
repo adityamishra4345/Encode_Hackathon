@@ -172,7 +172,13 @@ def _normalize_posts(posts: pd.DataFrame | Iterable[dict[str, Any]]) -> pd.DataF
     df["creator_id"] = df["creator_id"].astype(str)
     df["published_at"] = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
     df = df.loc[df["published_at"].notna()].copy()
-    df["views"] = pd.to_numeric(df["views"], errors="coerce").fillna(0.0).clip(lower=0.0).astype(np.float64)
+    df["views"] = (
+        pd.to_numeric(df["views"], errors="coerce")
+        .replace([np.inf, -np.inf], np.nan)
+        .fillna(0.0)
+        .clip(lower=0.0)
+        .astype(np.float64)
+    )
     if "duration_second" not in df.columns:
         df["duration_second"] = 0.0
     else:
@@ -586,13 +592,18 @@ def predict_creators(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any)
 
     bundle = load_artifacts()["creators"]
     lo, mid, hi = _predict_bundle(bundle, feat_df)
+    usual = np.nan_to_num(feat_df["usual_result"].to_numpy(dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    mid = np.nan_to_num(mid, nan=0.0, posinf=0.0, neginf=0.0)
+    lo = np.minimum(np.nan_to_num(lo, nan=0.0, posinf=0.0, neginf=0.0), mid)
+    hi = np.maximum(np.nan_to_num(hi, nan=0.0, posinf=0.0, neginf=0.0), mid)
+    hist_cnt = np.maximum(0, feat_df["hist_posts"].to_numpy(dtype=np.int64))
     return pd.DataFrame({
         "creator_id": feat_df["creator_id"].astype(str),
-        "usual_result": feat_df["usual_result"].astype(np.float64),
+        "usual_result": usual,
         "log_low": lo,
         "log_mid": mid,
         "log_high": hi,
-        "history_posts": feat_df["hist_posts"].astype(np.int64),
+        "history_posts": hist_cnt,
     }).sort_values("creator_id").reset_index(drop=True)
 
 

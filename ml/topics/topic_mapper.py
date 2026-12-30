@@ -19,6 +19,8 @@ import csv
 import hashlib
 import json
 import os
+import re
+import unicodedata
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
@@ -35,6 +37,86 @@ DEFAULT_TOPICS_PATH = SCRIPT_DIR / "topics.csv"
 
 MODEL_ID = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 MODEL_REV = "e8f8c211226b894fcb81acc59f3b34ba3efd5f42"
+
+# Deterministic multi-tag cap (keeps up to 3 close topics; eliminates 8-topic spillover)
+TOP_K = 3
+MARGIN = 0.08
+MIN_ALNUM = 3
+
+# Deterministic domain guardrails (NFKC applied only for regex checks; raw titles go to MiniLM)
+FREE_FIRE_RE = re.compile(
+    r"\bfree\s*fire\b|#freefire\b|\bm1887\b|\bmp40\b|\bwoodpecker\b|\bxm8\b|\bheadshot\s*rate\b|\bff\s+max\b",
+    re.IGNORECASE,
+)
+BGMI_RE = re.compile(r"\bbgmi\b|#bgmi\b|\bbattlegrounds\s+mobile\b", re.IGNORECASE)
+NFL_RE = re.compile(
+    r"\bnfl\b|#nfl\b|\btouchdown\b|\bquarterback\b|\bsuper\s*bowl\b|\binterception\b|\braiders\b|\bpatriots\b|\bchiefs\b|\bcowboys\b|\bpackers\b",
+    re.IGNORECASE,
+)
+SOCCER_RE = re.compile(
+    r"\bsoccer\b|\befootball\b|#efootball\b|\bfifa\b|\buefa\b|\bchampions\s+league\b|\bpremier\s+league\b|\bla\s*liga\b|\bmessi\b|\bronaldo\b",
+    re.IGNORECASE,
+)
+
+
+def _has_min_text(title: str, min_alnum: int = MIN_ALNUM) -> bool:
+    cnt = 0
+    for ch in title:
+        if ch.isalnum():
+            cnt += 1
+            if cnt >= min_alnum:
+                return True
+    return False
+
+
+def _apply_guardrails(titles: list[str], sims: np.ndarray, slug_to_col: dict[str, int]) -> np.ndarray:
+    """Skip <3-alnum/emoji-only titles and disambiguate Free Fire/BGMI & NFL/Soccer."""
+    out = sims.astype(np.float32, copy=True)
+    n = len(titles)
+    valid = np.zeros(n, dtype=bool)
+    ff_only = np.zeros(n, dtype=bool)
+    bgmi_only = np.zeros(n, dtype=bool)
+    nfl_only = np.zeros(n, dtype=bool)
+    soc_only = np.zeros(n, dtype=bool)
+    for i, raw in enumerate(titles):
+        t = unicodedata.normalize("NFKC", raw or "")
+        if not _has_min_text(t):
+            continue
+        valid[i] = True
+        hf, hb = bool(FREE_FIRE_RE.search(t)), bool(BGMI_RE.search(t))
+        if hf and not hb:
+            ff_only[i] = True
+        elif hb and not hf:
+            bgmi_only[i] = True
+        hn, hs = bool(NFL_RE.search(t)), bool(SOCCER_RE.search(t))
+        if hn and not hs:
+            nfl_only[i] = True
+        elif hs and not hn:
+            soc_only[i] = True
+
+    out[~valid, :] = -1e9
+    cb = slug_to_col.get("bgmi_gameplay")
+    cf = slug_to_col.get("free_fire_gameplay")
+    if cb is not None and cf is not None:
+        rm = out.max(axis=1)
+        if ff_only.any():
+            out[ff_only, cf] = np.maximum(out[ff_only, cf], rm[ff_only] + 0.01)
+            out[ff_only, cb] = -1e9
+        if bgmi_only.any():
+            out[bgmi_only, cb] = np.maximum(out[bgmi_only, cb], rm[bgmi_only] + 0.01)
+            out[bgmi_only, cf] = -1e9
+
+    cs = slug_to_col.get("football_soccer")
+    cn = slug_to_col.get("nfl_football")
+    if cs is not None and cn is not None:
+        rm = out.max(axis=1)
+        if nfl_only.any():
+            out[nfl_only, cn] = np.maximum(out[nfl_only, cn], rm[nfl_only] + 0.01)
+            out[nfl_only, cs] = -1e9
+        if soc_only.any():
+            out[soc_only, cs] = np.maximum(out[soc_only, cs], rm[soc_only] + 0.01)
+            out[soc_only, cn] = -1e9
+    return out
 
 
 def _parse_date_utc(val: Any) -> datetime:
@@ -78,6 +160,8 @@ class Method5TopicMatcher:
         rows.sort(key=lambda r: r["topic_id"])
 
         self.topic_ids: list[str] = [r["topic_id"] for r in rows]
+        self.slugs: list[str] = [r["slug"] for r in rows]
+        self.slug_to_col: dict[str, int] = {s: i for i, s in enumerate(self.slugs)}
         self.labels: dict[str, str] = {r["topic_id"]: r["label"] for r in rows}
         row_idxs = [int(r["proto_row_index"]) for r in rows]
         self.thresholds = np.array([float(r["threshold"]) for r in rows], dtype=np.float32)
@@ -137,8 +221,16 @@ class Method5TopicMatcher:
     def match_batch(self, post_ids: list[str], titles: list[str]) -> list[tuple[str, str]]:
         if not post_ids:
             return []
-        sims = self.score_titles(titles)
-        rows, cols = np.nonzero(sims >= self.thresholds[None, :])
+        sims = _apply_guardrails(titles, self.score_titles(titles), self.slug_to_col)
+        n, k = sims.shape
+        top1 = sims.max(axis=1, keepdims=True)
+        cand = sims >= np.maximum(self.thresholds[None, :], top1 - MARGIN)
+        if TOP_K < k:
+            tk = np.argpartition(-sims, TOP_K - 1, axis=1)[:, :TOP_K]
+            tm = np.zeros((n, k), dtype=bool)
+            np.put_along_axis(tm, tk, True, axis=1)
+            cand &= tm
+        rows, cols = np.nonzero(cand)
         return [(post_ids[r], self.topic_ids[c]) for r, c in zip(rows.tolist(), cols.tolist())]
 
 
@@ -175,7 +267,7 @@ def topic_map(posts: Any, as_of: Any = None, enable_content_cache: bool = False)
             if cutoff is not None and dt_val is not None and _parse_date_utc(dt_val) >= cutoff:
                 continue
             kept_ids.append(str(pid))
-            kept_titles.append("" if ttl is None else str(ttl))
+            kept_titles.append("" if (ttl is None or ttl != ttl) else str(ttl))
         pairs = matcher.match_batch(kept_ids, kept_titles)
         import pandas as pd
         return pd.DataFrame(pairs, columns=["post_id", "topic_id"])
@@ -200,9 +292,12 @@ def run_self_tests() -> dict[str, Any]:
         {"post_id": "p2", "published_at": "2026-10-01", "title": "BGMI intense 1v4 clutch gameplay mobile"},
         {"post_id": "p3", "published_at": "2026-10-02", "title": "Sunscreen post ON as_of date (must exclude)"},
         {"post_id": "p4", "published_at": "2026-10-05", "title": "Sunscreen post AFTER as_of date (must exclude)"},
+        {"post_id": "p5", "published_at": "2026-10-01", "title": "👀👀"},
+        {"post_id": "p6", "published_at": "2026-10-01", "title": "Garena Free Fire Max 1v4 headshot rank push gameplay"},
+        {"post_id": "p7", "published_at": "2026-10-01", "title": "NFL Week 4 Chiefs touchdown quarterback highlight"},
     ]
     r1 = topic_map(sample, as_of="2026-10-02")
-    assert all(x["post_id"] not in {"p3", "p4"} for x in r1), f"LEAK in cutoff test: {r1}"
+    assert all(x["post_id"] not in {"p3", "p4", "p5"} for x in r1), f"LEAK/emoji in cutoff test: {r1}"
     assert r1 == topic_map(sample, as_of="2026-10-02"), "Determinism check FAILED!"
 
     mutated = [dict(x) for x in sample]
@@ -210,6 +305,11 @@ def run_self_tests() -> dict[str, Any]:
     r2 = topic_map(mutated, as_of="2026-10-02")
     p1_before = {x["topic_id"] for x in r1 if x["post_id"] == "p1"}
     p1_after = {x["topic_id"] for x in r2 if x["post_id"] == "p1"}
+    p6_topics = {x["topic_id"] for x in r1 if x["post_id"] == "p6"}
+    p7_topics = {x["topic_id"] for x in r1 if x["post_id"] == "p7"}
+    assert 1 <= len(p1_before) <= TOP_K, f"TOP_K check FAILED: {p1_before}"
+    assert "t_090" in p6_topics and "t_078" not in p6_topics, f"Free Fire guardrail FAILED: {p6_topics}"
+    assert "t_122" in p7_topics and "t_120" not in p7_topics, f"NFL guardrail FAILED: {p7_topics}"
     assert p1_before != p1_after, f"CACHE BUG: mutated p1 stayed {p1_before}"
 
     cached = Method5TopicMatcher(enable_content_cache=True)
@@ -218,10 +318,15 @@ def run_self_tests() -> dict[str, Any]:
     return {
         "cutoff_test_passed": True,
         "determinism_test_passed": True,
+        "emoji_skip_test_passed": True,
+        "top_k_3_test_passed": True,
+        "guardrail_ff_nfl_test_passed": True,
         "altered_title_test_passed": True,
         "content_hash_cache_test_passed": True,
         "p1_before_topics": sorted(p1_before),
         "p1_after_topics": sorted(p1_after),
+        "p6_free_fire_topics": sorted(p6_topics),
+        "p7_nfl_topics": sorted(p7_topics),
     }
 
 

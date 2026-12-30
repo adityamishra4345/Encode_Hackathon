@@ -43,9 +43,16 @@ UNSEEN_CSV = DATA_NOTE_DIR / "unseen_creators.csv"
 
 POSTS_PARQUET = PROCESSED_DIR / "posts.parquet"
 CREATORS_PARQUET = PROCESSED_DIR / "creators.parquet"
+POSTS_CSV = PROCESSED_DIR / "posts.csv"
+CREATORS_CSV = PROCESSED_DIR / "creators.csv"
+SPLITS_JSON = ROOT_DIR / "ml" / "splits.json"
 
 # Locked Day 3 constants (see data/data_note/DAY_3_DATA_NOTE.md)
 COLLECTED_AT = "2026-12-26"
+RANDOM_SEED = 42
+TUNE_START_STR = "2026-08-07"
+TEST_START_STR = "2026-10-02"
+DATA_END_STR = "2026-11-27"  # exclusive upper bound (final_test ends 2026-11-26 23:59:59 UTC)
 TRAIN_END = pd.Timestamp("2026-08-06 23:59:59", tz="UTC")
 TUNE_END = pd.Timestamp("2026-10-01 23:59:59", tz="UTC")
 FINAL_TEST_END = pd.Timestamp("2026-11-26 23:59:59", tz="UTC")
@@ -167,6 +174,31 @@ def prepare() -> dict[str, Any]:
     creators.to_parquet(CREATORS_PARQUET, index=False)
     posts.to_parquet(POSTS_PARQUET, index=False)
 
+    # Export backend CSVs matching backend/src/core/data.ts exact headers & YYYY-MM-DD dates
+    creators_csv_df = creators[["creator_id", "name", "followers"]].copy()
+    creators_csv_df.to_csv(CREATORS_CSV, index=False, encoding="utf-8", quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+
+    posts_csv_df = pd.DataFrame({
+        "post_id": posts["post_id"],
+        "creator_id": posts["creator_id"],
+        "published_at": posts["published_at"].dt.strftime("%Y-%m-%d"),
+        "title": posts["title"],
+        "views": posts["views"],
+        "collected_at": posts["collected_at"],
+    })
+    posts_csv_df.to_csv(POSTS_CSV, index=False, encoding="utf-8", quoting=csv.QUOTE_MINIMAL, lineterminator="\n")
+
+    # Export locked Day 3 split metadata matching backend/src/core/snapshot.ts SplitDates schema
+    splits_payload = {
+        "test_start": TEST_START_STR,
+        "tune_start": TUNE_START_STR,
+        "data_end": DATA_END_STR,
+        "unseen_creator_ids": sorted(unseen_ids),
+        "seed": RANDOM_SEED,
+    }
+    SPLITS_JSON.parent.mkdir(parents=True, exist_ok=True)
+    SPLITS_JSON.write_text(json.dumps(splits_payload, indent=2) + "\n", encoding="utf-8")
+
     # Verify split counts match DAY_3_DATA_NOTE.md
     split_counts = (
         posts.groupby(["split", "is_unseen"]).size().unstack(fill_value=0).to_dict(orient="index")
@@ -201,6 +233,12 @@ def prepare() -> dict[str, Any]:
             "posts_mb": round(POSTS_PARQUET.stat().st_size / (1024 ** 2), 2),
             "creators_parquet": str(CREATORS_PARQUET),
             "creators_kb": round(CREATORS_PARQUET.stat().st_size / 1024, 1),
+            "posts_csv": str(POSTS_CSV),
+            "posts_csv_mb": round(POSTS_CSV.stat().st_size / (1024 ** 2), 2),
+            "creators_csv": str(CREATORS_CSV),
+            "creators_csv_kb": round(CREATORS_CSV.stat().st_size / 1024, 1),
+            "splits_json": str(SPLITS_JSON),
+            "splits_unseen_count": len(splits_payload["unseen_creator_ids"]),
         },
     }
     print(json.dumps(summary, indent=2))

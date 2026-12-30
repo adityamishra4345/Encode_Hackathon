@@ -7,11 +7,11 @@ Everything needed to run, integrate, and verify Member 1's ML pipeline (`26 / 50
 | File | What it does |
 | --- | --- |
 | `prepare.py` | Cleans raw CSVs into `data/processed/posts.parquet` & `creators.parquet`; provides `filter_allowed_views()` (7-day lag) & `price_per_post_inr()`. |
-| `topics/` | Frozen 124-topic offline MiniLM matcher (`topic_map(posts, as_of)`). See [topics/README.md](./topics/README.md). |
-| `build_trend_data.py` | Tags `train_seen + tuning_seen` (`< 2026-10-02`) once into `data/processed/topic_counts_pretest.parquet` for fast Trend Scout tuning. |
-| `trend.py` | **Trend Scout v1** (Ridge + LightGBM 50/50 blend, 15 past-only features) + live `forecast(posts, as_of)` contract. |
+| `topics/` | Frozen 124-topic offline MiniLM matcher with `TOP_K = 3` (`MARGIN = 0.08`) + deterministic guardrails (`topic_map(posts, as_of)`). See [topics/README.md](./topics/README.md). |
+| `build_trend_data.py` | Tags `train_seen + tuning_seen` (`< 2026-10-02`) once into `data/processed/topic_counts_pretest.parquet` (plus `topic_events_pretest.parquet` for per-event Trend Scout v2 training). |
+| `trend.py` | **Trend Scout v2** (`ExtraTreesRegressor + LogisticRegression(is_winner)` z-blend + `Ridge` calibration anchor, 22 past-only features = 15 base + 7 anti-spam/adoption; zero `views` dependency) + live `forecast(posts, as_of)` contract. |
 | `influencer.py` | **Influencer Intel v1** (CPU-only 2-seed LightGBM L1 + quantile `q10/q90` + CQR) + live `predict_creators` / `predict_posts` contracts. |
-| `artifacts/` | Frozen trained models (`trend_model.joblib` `226.5 KB`, `influencer_models.joblib` `17.60 MB`). Zero raw YouTube data. |
+| `artifacts/` | Frozen trained models (`trend_model.joblib` `7.78 MB`, `influencer_models.joblib` `17.60 MB`). Zero raw YouTube data. |
 | `verify_contracts.py` | 5-suite automated audit checking schemas, future cutoffs, 7-day lag, altered data, zero `followers` use, and determinism. |
 | `requirements.txt` | Pinned CPU package versions for `ml/` (install `topics/requirements.txt` as well for `topic_map` / `forecast` GPU support). |
 | `DAY_7_ML_SUMMARY.md` | Short tuning summary ready for the Day 7 one-pager. |
@@ -44,7 +44,7 @@ Every function drops `published_at >= as_of`, computes dynamically on whatever `
 
 | Function | Exact Return Columns | Notes |
 | --- | --- | --- |
-| `ml.topics.topic_mapper.topic_map(posts, as_of)` | `post_id`, `topic_id` | Offline MiniLM (`rev e8f8c211...`). |
+| `ml.topics.topic_mapper.topic_map(posts, as_of)` | `post_id`, `topic_id` | Offline MiniLM (`rev e8f8c211...`), `TOP_K = 3`, `MARGIN = 0.08`, emoji/FF-BGMI/NFL-Soccer guardrails. |
 | `ml.trend.forecast(posts, as_of)` | `topic_id`, `label`, `growth` | Calls `topic_map` live; active topics (`>= 10` posts in prior 8w), sorted desc. |
 | `ml.influencer.predict_creators(posts, as_of)` | `creator_id`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | History-only (`70` feats), strict `<= as_of - 7d` view lag, no future title/duration. |
 | `ml.influencer.predict_posts(posts, as_of)` | `post_id`, `creator_id`, `published_at`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | Post-level (`119` feats), strict `<= t_i - 7d` view lag. |
@@ -53,7 +53,7 @@ Every function drops `published_at >= as_of`, computes dynamically on whatever `
 
 ## 4. Verified Tuning Scores (Pre-Freeze Reference)
 
-- **Trend Scout (`4 pts`, 5 tuning dates `2026-08-07` → `09-04`):** **`5.40 / 10`** (`[4, 8, 5, 5, 5]`) vs. Random `2.02` & Momentum `0.20` *(54-week CV inside `train`: `5.52 / 10`, never below `3 / 10`)*.
+- **Trend Scout v2 (`4 pts`, 5 tuning dates `2026-08-07` → `09-04`):** **`6.20 / 10`** (`[9, 5, 7, 4, 6]`; Ridge anchor `6.20`, ExtraTrees `6.00`, LogReg `6.60`) vs. Random `2.02` & Momentum `0.80` *(1-year walk-forward CV inside `train`: **`CV54 = 6.093 / 10`**, **`IND4 = 6.096 / 10`** across all 4 monthly phases [`p0 = 6.14`], **`50 / 50 (100.0%)`** rolling 5-week windows beating both baselines, **`CV50 = 6.132`**, `min 4.40`, `max 7.40`; 5-seed paired gain vs. `f79199c` `v1`: **`+0.330` `CV54`**, 95% CI `[+0.067, +0.596]`, winning **`39 / 50 (78%)`** rolling 5-week windows)*.
 - **Influencer Intel (`22 pts`, 1,000-creator bootstrap 95% CIs):**
   - `predict_creators` (`70` feats): seen **`0.9310`** (base `0.9806`, CI `[+0.0398, +0.0603]`), unseen **`1.0544`** (base `1.1038`, CI `[+0.0221, +0.0674]`), 80% range seen **`79.09%`** (`w=2.8620`, `-5.2%`), unseen **`83.63%`** (base failed `73.39%`).
   - `predict_posts` (`119` feats): seen **`0.8730`** (base `0.9806`, CI `[+0.0887, +0.1298]`), unseen **`1.0276`** (base `1.1038`, CI `[+0.0509, +0.1126]`), 80% range seen **`79.03%`** (`w=2.6845`, `-11.0%`), unseen **`82.33%`**.
@@ -70,15 +70,13 @@ Write one small script (e.g. `ml/run_final_test.py`) **only after** you submit y
 2. Record the exact commit ID (`git rev-parse HEAD`) and send it to your team leader **before** opening `final_test`.
 
 ### Step 1 — Trend Scout Final Test (`2026-10-02` → `2026-10-30`)
-1. Copy the logic of `build_trend_data.py` with two changes only:
-   - Include `split` in `["train", "tuning", "final_test"]` (seen creators only — **still exclude `buffer_30d`!**).
-   - Call `topic_map(pre, as_of="2026-11-27")` and save to `data/processed/topic_counts_prebuffer.parquet`.
-2. Load grids with `load_daily_grids(prebuffer_path)`.
-3. Load your **frozen** `ml/artifacts/trend_model.joblib` via `load_artifact()` — **do NOT call `fit_models()` again.**
+1. Tag seen posts with `split` in `["train", "tuning", "final_test"]` (seen creators only — **still exclude `buffer_30d`!**) via `topic_map(pre, as_of="2026-11-27")` and save per-event pairs (`post_id, creator_id, topic_id, date, split`) to `data/processed/topic_events_prebuffer.parquet`.
+2. Load grids and event index with `posts, creators, ev_index = load_events_and_grids(prebuffer_events_path)`.
+3. Load your **frozen** `ml/artifacts/trend_model.joblib` via `bundle = load_artifact()` — **do NOT call `fit_models()` again.**
 4. Loop over the 5 final-test weekly dates:
    `["2026-10-02", "2026-10-09", "2026-10-16", "2026-10-23", "2026-10-30"]`
-   - Call `make_snapshot(posts, creators, d, with_target=True)`. *(Check: `2026-10-30 + 27d = 2026-11-26`, exact last day of `final_test`!)*
-   - Score **Random** (`10 * winners / active`), **Momentum** (`score_top10(snap, "momentum")`), and your **frozen model** (`predict_blend(ridge, gbm, snap)`).
+   - Call `make_snapshot(posts, creators, d, with_target=True, ev_index=ev_index)`. *(Check: `2026-10-30 + 27d = 2026-11-26`, exact last day of `final_test`!)*
+   - Score **Random** (`10 * winners / active`), **Momentum** (`score_top10(snap, "momentum")`), and your **frozen model** (`predict_calibrated_log_growth(bundle, snap)`).
    - Print per-date hits and the 5-date average.
 
 ### Step 2 — Influencer Intel Final Test (`final_test_seen`, `final_test_unseen`, `3-post-only`)
