@@ -109,7 +109,7 @@ export class LlmClient {
         };
 
         const completion = await client.chat.completions.create(
-          createPayload as Parameters<typeof client.chat.completions.create>[0],
+          createPayload as unknown as Parameters<typeof client.chat.completions.create>[0],
           { timeout: params.timeoutMs }
         );
 
