@@ -10,8 +10,8 @@ Everything needed to run, integrate, and verify Member 1's ML pipeline (`26 / 50
 | `topics/` | Frozen 124-topic offline MiniLM matcher with `TOP_K = 3` (`MARGIN = 0.08`) + deterministic guardrails (`topic_map(posts, as_of)`). See [topics/README.md](./topics/README.md). |
 | `build_trend_data.py` | Tags `train_seen + tuning_seen` (`< 2026-10-02`) once into `data/processed/topic_counts_pretest.parquet` (plus `topic_events_pretest.parquet` for per-event Trend Scout v2 training). |
 | `trend.py` | **Trend Scout v2** (`ExtraTreesRegressor + LogisticRegression(is_winner)` z-blend + `Ridge` calibration anchor, 22 past-only features = 15 base + 7 anti-spam/adoption; zero `views` dependency) + live `forecast(posts, as_of)` contract. |
-| `influencer.py` | **Influencer Intel v2** (100% CPU-only 4-model blend: `L1×2 + Huber + ExtraTrees`, `81f` / `164f` + 2-model CQR range) + live `predict_creators` / `predict_posts` contracts. |
-| `artifacts/` | Frozen trained models (`trend_model.joblib` `7.78 MB`, `influencer_models.joblib` `28.50 MB`). Zero raw YouTube data. |
+| `influencer.py` | **Influencer Intel v2.1** (100% CPU-only 4-model blend: `L1×2 + Huber + ExtraTrees`, `81f` / `174f` + 2-model CQR range) + live `predict_creators` / `predict_posts` contracts. |
+| `artifacts/` | Frozen trained models (`trend_model.joblib` `7.78 MB`, `influencer_models.joblib` `28.54 MB`). Zero raw YouTube data. |
 | `verify_contracts.py` | 5-suite automated audit checking schemas, future cutoffs, 7-day lag, altered data, zero `followers` use, and determinism. |
 | `requirements.txt` | Pinned CPU package versions for `ml/` (install `topics/requirements.txt` as well for `topic_map` / `forecast` GPU support). |
 | `DAY_7_ML_SUMMARY.md` | Short tuning summary ready for the Day 7 one-pager. |
@@ -47,17 +47,17 @@ Every function drops `published_at >= as_of`, computes dynamically on whatever `
 | `ml.topics.topic_mapper.topic_map(posts, as_of)` | `post_id`, `topic_id` | Offline MiniLM (`rev e8f8c211...`), `TOP_K = 3`, `MARGIN = 0.08`, emoji/FF-BGMI/NFL-Soccer guardrails. |
 | `ml.trend.forecast(posts, as_of)` | `topic_id`, `label`, `growth` | Calls `topic_map` live; active topics (`>= 10` posts in prior 8w), sorted desc. |
 | `ml.influencer.predict_creators(posts, as_of)` | `creator_id`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | History-only (`81` feats), strict `<= as_of - 7d` view lag, no future title/duration. |
-| `ml.influencer.predict_posts(posts, as_of)` | `post_id`, `creator_id`, `published_at`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | Post-level (`164` feats incl. continuous duration kNN & creator-local IDF token kNN), strict `<= t_i - 7d` view lag. |
+| `ml.influencer.predict_posts(posts, as_of)` | `post_id`, `creator_id`, `published_at`, `usual_result`, `log_low`, `log_mid`, `log_high`, `history_posts` | Post-level (`174` feats incl. duration kNN, IDF token kNN, multilingual char-4-gram & joint `dur×char4` kNN), strict `<= t_i - 7d` view lag. |
 
 *(Convert predictions back to views with `(usual_result + 1) * exp(log_value) - 1`. Note: `predict_posts` excludes rows with `published_at >= as_of`, so pass `as_of = target_day + 1` if you want to score a post stamped on `target_day`.)*
 
 ## 4. Verified Tuning Scores (Pre-Freeze Reference)
 
 - **Trend Scout v2 (`4 pts`, 5 tuning dates `2026-08-07` → `09-04`):** **`6.20 / 10`** (`[9, 5, 7, 4, 6]`; Ridge anchor `6.20`, ExtraTrees `6.00`, LogReg `6.60`) vs. Random `2.02` & Momentum `0.80` *(1-year walk-forward CV inside `train`: **`CV54 = 6.093 / 10`**, **`IND4 = 6.096 / 10`** across all 4 monthly phases [`p0 = 6.14`], **`50 / 50 (100.0%)`** rolling 5-week windows beating both baselines, **`CV50 = 6.132`**, `min 4.40`, `max 7.40`; 5-seed paired gain vs. `f79199c` `v1`: **`+0.330` `CV54`**, 95% CI `[+0.067, +0.596]`, winning **`39 / 50 (78%)`** rolling 5-week windows)*.
-- **Influencer Intel v2 (`22 pts`, 100% CPU-only 4-model blend `L1×2 + Huber + ExtraTrees`, 1,000-creator bootstrap 95% CIs):**
-  - `predict_creators` (`81` feats): seen **`0.9311`** (base `0.9806`, CI `[+0.0393, +0.0602]`), unseen **`1.0411`** *(down from `1.0544`)* (base `1.1038`, CI `[+0.0277, +0.0774]`), 80% range seen **`79.07%`** (`w=2.8589`, `-5.3%`), unseen **`83.06%`** (`w=3.4691`, base failed `73.39%`).
-  - `predict_posts` (`164` feats): seen **`0.8559`** *(down from `0.8730`)* (base `0.9806`, CI `[+0.1042, +0.1476]`), unseen **`1.0166`** *(down from `1.0276`)* (base `1.1038`, CI `[+0.0585, +0.1221]`), 80% range seen **`78.82%`** (`w=2.6181`, `-13.2%`), unseen **`80.58%`** (`w=3.1870`).
-  - Honest `3-post-only` unseen check: **`1.1052`** (`creators`, down from `1.1130`) / `1.1266` (`posts`) vs. handicapped 10-post baseline `1.1038` *(beats fair naive 3-post median `1.2226` by `-0.117` / `-0.096` MAE)*.
+- **Influencer Intel v2.1 (`22 pts`, 100% CPU-only 4-model blend `L1×2 + Huber + ExtraTrees`, 10,000-creator bootstrap 95% CIs):**
+  - `predict_creators` (`81` feats, `need_text=False`, `14.4s` for all 673 seen creators): seen **`0.9309`** (base `0.9806`, CI `[+0.0392, +0.0602]`), unseen **`1.0410`** *(down from `1.0544`)* (base `1.1038`, CI `[+0.0293, +0.0774]`), 80% range seen **`79.07%`** (`w=2.8589`, `-5.3%`), unseen **`83.06%`** (`w=3.4691`, base failed `73.39%`).
+  - `predict_posts` (`174` feats, `+char4 + joint dur×char4 kNN`): seen **`0.8539`** *(down from `0.8730` `v1` / `0.8558` `164f`; paired `v2.1 vs 164f` **`+0.0019 [+0.0007, +0.0031]`**)* (base `0.9806`, CI `[+0.1054, +0.1479]`), unseen **`1.0101`** *(down from `1.0276` `v1` / `1.0173` `164f`; paired `v2.1 vs 164f` **`+0.0072 [+0.0008, +0.0101]`**)* (base `1.1038`, CI `[+0.0638, +0.1304]`), 80% range seen **`78.57%`** (`w=2.6075`, `-13.6%`), unseen **`80.68%`** (`w=3.2035`).
+  - Honest `3-post-only` unseen check: **`1.1052`** (`creators`, down from `1.1130`) / `1.1266` (`posts` `164f`) vs. handicapped 10-post baseline `1.1038` *(beats fair naive 3-post median `1.2226` by `-0.117` / `-0.096` MAE)*.
 
 ---
 
