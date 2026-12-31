@@ -46,6 +46,7 @@ YEAR_RE = re.compile(r"\b202[3-7]\b")
 MONEY_RE = re.compile(r"(\$|₹|rs\.?|lakh|crore|budget|cheap|under\s+\d+|free|\bprice\b)", re.IGNORECASE)
 DEVA_RE = re.compile(r"[\u0900-\u097F]")
 TOK_RE = re.compile(r"[\w\u0900-\u097F]+", re.UNICODE)
+SPACE_RE = re.compile(r"\s+")
 STOP_TOK = {
     "the", "and", "for", "with", "this", "that", "from", "your", "you",
     "are", "was", "shorts", "short", "viral", "video", "youtube", "trending",
@@ -71,6 +72,11 @@ NEW_POST_FEATS = [
     "jacc_idf_past_y_120", "jacc_idf_rec180_120", "jacc_idf_hit_minus_flop_120",
     "jacc_top5_y_120", "jacc_sim_max_120", "jacc_stem_past_y_120",
     "jacc_idf_same_fmt_120", "fmt_dur_ratio_knn",
+    # Phase D: multilingual char 4-gram kNN + joint (duration x char4) kNN + post-level calendar seasonality
+    "mo_ratio_shrunk", "qtr_ratio_shrunk", "wknd_ratio_shrunk",
+    "char4_jacc_y_80", "char4_top5_y_80", "char4_rec180_y_80",
+    "char4_hit_minus_flop_80", "char4_max_sim_80",
+    "joint_dur_char4_y_80", "joint_dur_char4_top5_80",
 ]
 
 HIST_FEATS = [
@@ -153,6 +159,22 @@ def _tok_and_stem(s: str) -> tuple[frozenset[str], frozenset[str]]:
         return frozenset(), frozenset()
     ws = [t for t in TOK_RE.findall(s.lower()) if len(t) >= 3 and t not in STOP_TOK]
     return frozenset(ws), frozenset(t[:4] for t in ws if len(t) >= 4)
+
+
+def _char4_set(s: str) -> frozenset[str]:
+    if not s:
+        return frozenset()
+    t = SPACE_RE.sub(" ", s.lower().strip())
+    if len(t) < 4:
+        return frozenset((t,)) if t else frozenset()
+    out: set[str] = set()
+    for i in range(len(t) - 3):
+        g = t[i : i + 4]
+        if "  " not in g:
+            out.add(g)
+            if len(out) >= 40:
+                break
+    return frozenset(out)
 
 
 def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
@@ -288,17 +310,18 @@ def build_features(
     ish = df["is_short"].to_numpy(dtype=np.float32)
     dw_arr = df["published_at"].dt.day_of_week.to_numpy(dtype=np.int32)
     hr_arr = df["published_at"].dt.hour.to_numpy(dtype=np.int32)
+    mo_arr = (df["published_at"].dt.month.to_numpy(dtype=np.int32) - 1)
+    qtr_arr = (mo_arr // 3).astype(np.int32)
+    wknd_arr = (dw_arr >= 5).astype(np.int32)
     hbk_arr = (hr_arr // 6).astype(np.int32)
     bk_arr = np.array([_dur_bucket(x) for x in dur], dtype=np.int32)
     bk10_arr = np.array([_dur_bk10(x) for x in dur], dtype=np.int32)
     titles_all = df["title"].tolist()
     tlens_all = np.array([len(s) for s in titles_all], dtype=np.float32)
     htags_all = np.array([s.count("#") for s in titles_all], dtype=np.float32)
-    toks_stems_all = (
-        [_tok_and_stem(s) for s in titles_all]
-        if (max_hist_override is None and need_text)
-        else None
-    )
+    use_text = (max_hist_override is None and need_text)
+    toks_stems_all = [_tok_and_stem(s) for s in titles_all] if use_text else None
+    c4_all = [_char4_set(s) for s in titles_all] if use_text else None
     is_q = df["_is_query"].to_numpy(dtype=bool)
 
     feat_names = [c for c in POST_FEATS if c not in _NON_COMPUTED_COLS]
@@ -312,6 +335,7 @@ def build_features(
         t_c, v_c, lv_c = ts_sec[idx], views[idx], logv[idx]
         d_c, ld_c, s_c = dur[idx], logd[idx], ish[idx]
         dw_c, hr_c, hbk_c = dw_arr[idx], hr_arr[idx], hbk_arr[idx]
+        mo_c, qt_c, wk_c = mo_arr[idx], qtr_arr[idx], wknd_arr[idx]
         bk_c, b10_c = bk_arr[idx], bk10_arr[idx]
         tl_c, ht_c = tlens_all[idx], htags_all[idx]
         q_c = is_q[idx]
@@ -353,14 +377,19 @@ def build_features(
         b10_lv: list[list[float]] = [[] for _ in range(10)]
         hbk_lv: list[list[float]] = [[] for _ in range(4)]
         dow_lv: list[list[float]] = [[] for _ in range(7)]
+        mo_lv: list[list[float]] = [[] for _ in range(12)]
+        qt_lv: list[list[float]] = [[] for _ in range(4)]
+        wk_lv: list[list[float]] = [[] for _ in range(2)]
         last_2x_t = last_half_t = -1.0
         df_cnt: Counter[str] = Counter()
         n_seen_tok = 0
         hist_y: list[float] = []
         hist_t: list[float] = []
         hist_s: list[float] = []
+        hist_ld: list[float] = []
         hist_tok: list[frozenset[str]] = []
         hist_stm: list[frozenset[str]] = []
+        hist_c4: list[frozenset[str]] = []
         ptr = 0
 
         for k in range(m):
@@ -397,6 +426,9 @@ def build_features(
                 b10_lv[int(b10_c[ptr])].append(plv)
                 hbk_lv[int(hbk_c[ptr])].append(plv)
                 dow_lv[int(dw_c[ptr])].append(plv)
+                mo_lv[int(mo_c[ptr])].append(plv)
+                qt_lv[int(qt_c[ptr])].append(plv)
+                wk_lv[int(wk_c[ptr])].append(plv)
                 if max_hist_override is None and ptr >= 10:
                     u_prev = float(np.median(lv_c[ptr - 10 : ptr]))
                     yp_val = plv - u_prev
@@ -412,8 +444,10 @@ def build_features(
                         hist_y.append(yp_val)
                         hist_t.append(float(t_c[ptr]))
                         hist_s.append(float(s_c[ptr]))
+                        hist_ld.append(float(ld_c[ptr]))
                         hist_tok.append(tk_p)
                         hist_stm.append(sm_p)
+                        hist_c4.append(c4_all[int(idx[ptr])])
                 elif toks_stems_all is not None:
                     tk_p, _ = toks_stems_all[int(idx[ptr])]
                     for w_tok in tk_p:
@@ -758,6 +792,64 @@ def build_features(
                     if sm_pos.any():
                         wsm = sims_stm[sm_pos]
                         f["jacc_stem_past_y_120"][gi] = float((wsm * ya120[sm_pos]).sum() / (float(wsm.sum()) + 0.5))
+
+            # Phase D post-level seasonality + char4 & joint (duration x char4) kNN
+            # Matches Phase D training definition: median of log1p(views) over last 10 allowed posts
+            lu10_log = float(np.median(lv10))
+            ml_d = mo_lv[int(mo_c[k])]
+            if ml_d:
+                nm_d = len(ml_d)
+                f["mo_ratio_shrunk"][gi] = float((np.median(ml_d[-30:]) - lu10_log) * nm_d / (nm_d + 5.0))
+            ql_d = qt_lv[int(qt_c[k])]
+            if ql_d:
+                nq_d = len(ql_d)
+                f["qtr_ratio_shrunk"][gi] = float((np.median(ql_d[-40:]) - lu10_log) * nq_d / (nq_d + 5.0))
+            wl_d = wk_lv[int(wk_c[k])]
+            if wl_d:
+                nw_d = len(wl_d)
+                f["wknd_ratio_shrunk"][gi] = float((np.median(wl_d[-40:]) - lu10_log) * nw_d / (nw_d + 5.0))
+
+            if c4_all is not None and len(hist_y) >= 5:
+                qc4 = c4_all[gi]
+                if qc4:
+                    sub_y8 = hist_y[-80:]
+                    sub_t8 = hist_t[-80:]
+                    sub_ld8 = hist_ld[-80:]
+                    sub_c4 = hist_c4[-80:]
+                    csims = np.zeros(len(sub_y8), dtype=np.float32)
+                    qlen = len(qc4)
+                    for jc, tc4 in enumerate(sub_c4):
+                        if not tc4:
+                            continue
+                        inter = len(qc4 & tc4)
+                        if inter > 0:
+                            csims[jc] = inter / (qlen + len(tc4) - inter)
+                    ya8 = np.array(sub_y8, dtype=np.float32)
+                    f["char4_max_sim_80"][gi] = float(csims.max())
+                    cpos = csims > 0
+                    if cpos.any():
+                        wp = csims[cpos]
+                        yp = ya8[cpos]
+                        f["char4_jacc_y_80"][gi] = float((wp * yp).sum() / (float(wp.sum()) + 0.5))
+                        ag = np.maximum(0.0, (float(t_c[k]) - np.array(sub_t8, dtype=np.float64)[cpos]) / 86400.0)
+                        wpr = wp * np.power(0.5, ag / 180.0).astype(np.float32)
+                        f["char4_rec180_y_80"][gi] = float((wpr * yp).sum() / (float(wpr.sum()) + 0.35))
+                        kt = min(5, len(wp))
+                        ti = np.argpartition(-wp, kt - 1)[:kt]
+                        f["char4_top5_y_80"][gi] = float((wp[ti] * yp[ti]).sum() / (float(wp[ti].sum()) + 0.25))
+                    kh = max(5, len(ya8) // 10)
+                    oy = np.argsort(ya8)
+                    f["char4_hit_minus_flop_80"][gi] = float(csims[oy[-kh:]].mean() - csims[oy[:kh]].mean())
+                    da = np.array(sub_ld8, dtype=np.float32) - float(ld_c[k])
+                    dw = np.exp(-0.5 * (da * da) / (0.35 * 0.35)).astype(np.float32)
+                    jw = dw * (0.08 + csims)
+                    sjw = float(jw.sum())
+                    if sjw > 1e-6:
+                        ess = (sjw * sjw) / float((jw * jw).sum() + 1e-12)
+                        f["joint_dur_char4_y_80"][gi] = float((jw * ya8).sum() / sjw) * (ess / (ess + 4.0))
+                        kj = min(5, len(jw))
+                        tj = np.argpartition(-jw, kj - 1)[:kj]
+                        f["joint_dur_char4_top5_80"][gi] = float((jw[tj] * ya8[tj]).sum() / (float(jw[tj].sum()) + 0.25))
 
     mask = (hist_posts >= 10) & is_q
     if not mask.any():
