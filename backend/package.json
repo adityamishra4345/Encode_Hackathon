@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"tsx watch src/server.ts\" \"bridge/.venv/Scripts/python -m uvicorn bridge.app:app --host 127.0.0.1 --port 8001\"",
+    "dev": "concurrently \"tsx watch src/server.ts\" \"../.venv/Scripts/python -m uvicorn bridge.app:app --host 127.0.0.1 --port 8001\"",
     "dev:api": "tsx watch src/server.ts",
     "build": "tsc --noEmit",
     "test": "vitest run",
@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@fastify/cors": "^11.4.3",
-    "better-sqlite3": "^11.8.0",
+    "better-sqlite3": "^13.2.0",
     "csv-parse": "^5.6.0",
     "dotenv": "^16.4.7",
     "fastify": "^5.2.1",

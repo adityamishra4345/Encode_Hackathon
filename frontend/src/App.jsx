@@ -106,19 +106,6 @@ function ConflictDetails({ item, name }) {
 }
 
 export default function App() {
-  const [simToggle, setSimToggle] = useState(false);
-  const [simRunning, setSimRunning] = useState(false);
-  const [simResult, setSimResult] = useState(null);
-  const runCounterfactualSim = () => {
-    setSimRunning(true);
-    setTimeout(() => {
-      setSimResult({
-        potentialViews: "+1.8L views",
-        reallocation: "₹1,20,000 shift",
-      });
-      setSimRunning(false);
-    }, 500);
-  };
   const [step, setStep] = useState("brief");
   const [text, setText] = useState(PRESETS[0][1]);
   const [asOf, setAsOf] = useState("2026-10-01");
@@ -712,169 +699,210 @@ export default function App() {
           </>
         )}
 
-        {step === "why" && plan && (
-          <section className="why-v2" aria-label="Why this plan">
-            <header className="why-v2-head">
-              <h2>Why this plan</h2>
-              <p>Audit consensus, anomalies, and exclusion rationale across 3 verification agents</p>
-            </header>
+        {step === "why" && plan && (() => {
+          const disagreements = plan.disagreements ?? [];
+          const rejectedList = plan.rejected ?? [];
+          const wouldChange = plan.would_change_if ?? [];
+          const topDisagreement = disagreements[0] ?? null;
+          const creatorNameById = Object.fromEntries([
+            ...(plan.creators ?? []).map((c) => [c.creator_id, c.name]),
+            ...rejectedList.map((r) => [r.creator_id, r.name]),
+          ]);
+          const featuredRejected =
+            (topDisagreement &&
+              rejectedList.find((r) => r.creator_id === topDisagreement.creator_id)) ||
+            rejectedList.find((r) => typeof r.trust === "number") ||
+            rejectedList[0] ||
+            null;
+          const featuredTrust =
+            featuredRejected && typeof featuredRejected.trust === "number"
+              ? featuredRejected.trust
+              : null;
+          const featuredPct =
+            featuredTrust !== null ? `${Math.round(featuredTrust * 100)}%` : "0%";
+          const featuredName = topDisagreement
+            ? creatorNameById[topDisagreement.creator_id] || topDisagreement.creator_id
+            : null;
+          const avgSelectedTrust = (() => {
+            const vals = (plan.creators ?? [])
+              .map((c) => c.trust)
+              .filter((t) => typeof t === "number");
+            if (!vals.length) return null;
+            return vals.reduce((a, b) => a + b, 0) / vals.length;
+          })();
 
-            <div className="why-v2-agents">
-              <article className="why-v2-agent is-indigo">
-                <div className="why-v2-agent-top">
-                  <strong>Trend Scout</strong>
-                  <span className="why-v2-check is-indigo">✓</span>
-                </div>
-                <div className="why-v2-agent-value">Topic is growing · 94% momentum</div>
-                <div className="why-v2-agent-foot">
-                  <span>Seasonal search interest</span>
-                  <svg viewBox="0 0 64 20" className="why-v2-spark is-indigo" aria-hidden="true">
-                    <polyline fill="none" stroke="currentColor" strokeWidth="2.2" points="2,17 16,14 29,15 44,8 62,3" />
-                  </svg>
-                </div>
-              </article>
+          return (
+            <section className="why-v2" aria-label="Why this plan">
+              <header className="why-v2-head">
+                <h2>Why this plan</h2>
+                <p>Live consensus, disagreements, and exclusions returned by the backend planner</p>
+              </header>
 
-              <article className="why-v2-agent is-teal">
-                <div className="why-v2-agent-top">
-                  <strong>Influencer Intel</strong>
-                  <span className="why-v2-check is-teal">✓</span>
-                </div>
-                <div className="why-v2-agent-value">High expected result · 2.1x historical benchmark</div>
-                <div className="why-v2-agent-foot">
-                  <span>Creator fit &amp; reach</span>
-                  <svg viewBox="0 0 64 20" className="why-v2-spark is-teal" aria-hidden="true">
-                    <path fill="none" stroke="currentColor" strokeWidth="2.2" d="M2,18 C16,18 22,4 32,4 C42,4 48,18 62,18" />
-                  </svg>
-                </div>
-              </article>
-
-              <article className="why-v2-agent is-amber">
-                <div className="why-v2-agent-top">
-                  <strong>Campaign Auditor</strong>
-                  <span className="why-v2-flag">DISAGREEMENT DETECTED</span>
-                </div>
-                <div className="why-v2-agent-pill">Low trust score on Creator F</div>
-                <div className="why-v2-agent-foot">
-                  <span>Unexplained spike</span>
-                  <span>Score 0.32</span>
-                </div>
-              </article>
-            </div>
-
-            <article className="why-v2-dossier">
-              <div className="why-v2-dossier-grid">
-                <div className="why-v2-dossier-left">
-                  <div className="why-v2-title-line">
-                    <h3>Creator F: rejected</h3>
-                    <span className="why-v2-badge-red">[Agents Disagreed] Low Trust Exclusion</span>
+              <div className="why-v2-agents">
+                <article className="why-v2-agent is-indigo">
+                  <div className="why-v2-agent-top">
+                    <strong>Trend Scout</strong>
+                    <span className="why-v2-check is-indigo">✓</span>
                   </div>
-                  <div className="why-v2-handle">@creator_f · Excluded from Campaign Plan</div>
-                  <p className="why-v2-quote">
-                    {(plan.disagreements?.[0]?.why) || "The spike makes the past numbers unreliable."}
-                  </p>
-                </div>
-
-                <div className="why-v2-curve-box" aria-hidden="true">
-                  <div className="why-v2-curve-band" />
-                  <div className="why-v2-curve-callout">
-                    <strong>UNEXPLAINED SPIKE:</strong>
-                    <span>+640% abnormal view spike (Oct 18–22)</span>
+                  <div className="why-v2-agent-value">
+                    {topDisagreement
+                      ? topDisagreement.trend_scout
+                      : `${(plan.brief?.topics ?? []).length} brief topics scored`}
                   </div>
-                  <svg viewBox="0 0 360 110" className="why-v2-curve-svg">
-                    <line x1="0" y1="88" x2="360" y2="88" stroke="#cbd5e1" strokeDasharray="4 4" />
-                    <path
-                      fill="none"
-                      stroke="#4338ca"
-                      strokeWidth="2.4"
-                      d="M0,84 C24,78 42,92 66,85 C90,78 112,91 138,84 C166,76 196,92 224,82 C240,76 248,14 256,14 C264,14 270,76 286,74 C306,72 328,84 360,82"
-                    />
-                    <circle cx="256" cy="14" r="5" fill="#e11d48" />
-                  </svg>
-                </div>
+                  <div className="why-v2-agent-foot">
+                    <span>Active brief topics</span>
+                    <span>{(plan.brief?.topics ?? []).slice(0, 2).join(", ") || "All"}</span>
+                  </div>
+                </article>
+
+                <article className="why-v2-agent is-teal">
+                  <div className="why-v2-agent-top">
+                    <strong>Influencer Intel</strong>
+                    <span className="why-v2-check is-teal">✓</span>
+                  </div>
+                  <div className="why-v2-agent-value">
+                    {plan.total_expected
+                      ? `${plan.total_expected.mid.toLocaleString("en-IN")} expected mid views`
+                      : "No forecast returned"}
+                  </div>
+                  <div className="why-v2-agent-foot">
+                    <span>Selected creators</span>
+                    <span>{(plan.creators ?? []).length} creator{(plan.creators ?? []).length === 1 ? "" : "s"}</span>
+                  </div>
+                </article>
+
+                <article className="why-v2-agent is-amber">
+                  <div className="why-v2-agent-top">
+                    <strong>Campaign Auditor</strong>
+                    <span className="why-v2-flag">
+                      {disagreements.length > 0
+                        ? `${disagreements.length} DISAGREEMENT${disagreements.length === 1 ? "" : "S"}`
+                        : "NO CONFLICTS"}
+                    </span>
+                  </div>
+                  <div className="why-v2-agent-pill">
+                    {rejectedList.length > 0
+                      ? `${rejectedList.length} creator${rejectedList.length === 1 ? "" : "s"} rejected`
+                      : "0 creators rejected"}
+                  </div>
+                  <div className="why-v2-agent-foot">
+                    <span>Avg selected trust</span>
+                    <span>{avgSelectedTrust !== null ? avgSelectedTrust.toFixed(2) : "—"}</span>
+                  </div>
+                </article>
               </div>
 
-              <div className="why-v2-evidence-row">
-                <span className="why-v2-meta-pill">View Spike Audit</span>
-                <span className="why-v2-meta-pill">Bot Risk Index 0.88</span>
-                <span className="why-v2-meta-pill">Engagement Discrepancy</span>
-                <span className="why-v2-meta-pill">4-Week Abnormal Trend</span>
-                <span className="why-v2-meta-pill">Raw Logs</span>
-              </div>
-
-              <div className="why-v2-agent-chips">
-                <div className="why-v2-chip is-indigo">
-                  <strong>Trend Scout</strong>
-                  <span>Topic is growing</span>
-                </div>
-                <div className="why-v2-chip is-teal">
-                  <strong>Influencer Intel</strong>
-                  <span>High expected result</span>
-                </div>
-                <div className="why-v2-chip is-rose">
-                  <strong>Campaign Auditor</strong>
-                  <span>Low trust (Abnormal spike detected)</span>
-                </div>
-              </div>
-            </article>
-
-            <div className="why-v2-bottom">
-              <article className="why-v2-trust-card">
-                <h3>Trust-score breakdown gauge</h3>
-                <div className="why-v2-trust-body">
-                  <div className="why-v2-donut" style={{ "--p": "32%" }}>
-                    <div>
-                      <strong>0.32</strong>
-                      <span>out of 1.0</span>
+              {topDisagreement ? (
+                <article className="why-v2-dossier">
+                  <div className="why-v2-dossier-grid">
+                    <div className="why-v2-dossier-left">
+                      <div className="why-v2-title-line">
+                        <h3>
+                          {featuredName}: {topDisagreement.decision.replaceAll("_", " ")}
+                        </h3>
+                        <span className="why-v2-badge-red">Agents disagreed</span>
+                      </div>
+                      <div className="why-v2-handle">{topDisagreement.creator_id}</div>
+                      <p className="why-v2-quote">{topDisagreement.why}</p>
                     </div>
                   </div>
-                  <div className="why-v2-metrics">
-                    <div><strong>Trust Score:</strong> 0.32 / 1.00 (Critical Threshold: 0.65)</div>
-                    <div>Data Integrity: 28%</div>
-                    <div>Audience Authenticity: 34%</div>
-                    <div>Consistency Factor: 0.22</div>
-                  </div>
-                </div>
-                <div className="why-v2-leftout">
-                  <strong>Left out:</strong> Creator F — Unexplained view spike, trust score out of 1
-                </div>
-              </article>
 
-              <article className="why-v2-sim-card">
-                <div className="why-v2-sim-head">
-                  <h3>What would change the plan</h3>
+                  <div className="why-v2-agent-chips">
+                    <div className="why-v2-chip is-indigo">
+                      <strong>Trend Scout</strong>
+                      <span>{topDisagreement.trend_scout}</span>
+                    </div>
+                    <div className="why-v2-chip is-teal">
+                      <strong>Influencer Intel</strong>
+                      <span>{topDisagreement.influencer_intel}</span>
+                    </div>
+                    <div className="why-v2-chip is-rose">
+                      <strong>Campaign Auditor</strong>
+                      <span>{topDisagreement.campaign_auditor}</span>
+                    </div>
+                  </div>
+
+                  {disagreements.length > 1 && (
+                    <div className="why-v2-evidence-row" style={{ marginTop: 12 }}>
+                      {disagreements.slice(1, 5).map((d) => (
+                        <span key={d.creator_id} className="why-v2-meta-pill">
+                          {creatorNameById[d.creator_id] || d.creator_id}: {d.decision.replaceAll("_", " ")}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              ) : (
+                <article className="why-v2-dossier">
+                  <h3>No agent disagreements recorded</h3>
+                  <p className="why-v2-quote">
+                    All active agents agreed on the creator pool for this brief and cutoff date.
+                  </p>
+                </article>
+              )}
+
+              <div className="why-v2-bottom">
+                <article className="why-v2-trust-card">
+                  <h3>Rejected creator trust</h3>
+                  {featuredRejected ? (
+                    <>
+                      <div className="why-v2-trust-body">
+                        <div className="why-v2-donut" style={{ "--p": featuredPct }}>
+                          <div>
+                            <strong>{featuredTrust !== null ? featuredTrust.toFixed(2) : "—"}</strong>
+                            <span>out of 1.0</span>
+                          </div>
+                        </div>
+                        <div className="why-v2-metrics">
+                          <div><strong>Creator:</strong> {featuredRejected.name}</div>
+                          <div><strong>ID:</strong> {featuredRejected.creator_id}</div>
+                          <div><strong>Reason:</strong> {featuredRejected.reason}</div>
+                          <div><strong>Total rejected:</strong> {rejectedList.length}</div>
+                        </div>
+                      </div>
+                      {rejectedList.length > 1 && (
+                        <div className="why-v2-leftout">
+                          <strong>Also left out:</strong>{" "}
+                          {rejectedList
+                            .filter((r) => r.creator_id !== featuredRejected.creator_id)
+                            .slice(0, 3)
+                            .map((r) => `${r.name} (${r.reason})`)
+                            .join(" · ")}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="why-v2-quote">No creators were rejected for this plan.</p>
+                  )}
+                </article>
+
+                <article className="why-v2-sim-card">
+                  <div className="why-v2-sim-head">
+                    <h3>What would change the plan</h3>
+                  </div>
+                  {wouldChange.length > 0 ? (
+                    <ul>
+                      {wouldChange.map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="why-v2-quote">
+                      No change triggers were returned for this plan. Ask a follow-up question in chat to test a different budget or limit.
+                    </p>
+                  )}
                   <button
                     type="button"
-                    role="switch"
-                    aria-checked={simToggle}
-                    aria-label="Toggle counterfactual assumption"
-                    className={`why-v2-switch ${simToggle ? "is-on" : ""}`}
-                    onClick={() => setSimToggle((v) => !v)}
+                    className="why-v2-sim-btn"
+                    onClick={() => setStep("chat")}
                   >
-                    <span />
+                    Test a change in chat →
                   </button>
-                </div>
-                <ul>
-                  <li>Creator F posts normally for four more weeks <span>(requires 4 consecutive weeks of baseline non-spiked metrics)</span></li>
-                  <li>Audit re-evaluation lowers anomaly weight below 15% threshold</li>
-                  <li>Re-allocate budget: Potential view lift +1.8L if cleared (+₹1,20,000 reallocation)</li>
-                </ul>
-                <button
-                  type="button"
-                  className="why-v2-sim-btn"
-                  disabled={simRunning}
-                  onClick={runCounterfactualSim}
-                >
-                  {simRunning ? "Running simulation…" : "Run Counterfactual Sim →"}
-                </button>
-                {simResult && (
-                  <div className="why-v2-sim-output">
-                    {simResult.potentialViews} · {simResult.reallocation}
-                  </div>
-                )}
-              </article>
-            </div>
-          </section>
-        )}
+                </article>
+              </div>
+            </section>
+          );
+        })()}
 
         {step === "chat" && plan && (
           <div className="page chatpage">
