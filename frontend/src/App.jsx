@@ -868,8 +868,7 @@ export default function App() {
                           </div>
                         </div>
                         <div className="why-v2-metrics">
-                          <div><strong>Creator:</strong> {featuredRejected.name}</div>
-                          <div><strong>Creator:</strong> {creatorNameById[featuredRejected.creator_id] || "Creator"}</div>
+                          <div><strong>Creator:</strong> {creatorNameById[featuredRejected.creator_id] || featuredRejected.name || "Creator"}</div>
                           <div><strong>Reason:</strong> {featuredRejected.reason}</div>
                           <div><strong>Total rejected:</strong> {rejectedList.length}</div>
                         </div>
