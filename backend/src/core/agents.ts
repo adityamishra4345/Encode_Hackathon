@@ -59,7 +59,7 @@ async function callBridge<T>(
   schema: z.ZodType<T>
 ): Promise<T> {
   const baseUrl = bridgeUrl.replace(/\/+$/, "");
-  const timeoutMs = Number(process.env.BRIDGE_TIMEOUT_MS ?? 120_000);
+  const timeoutMs = Number(process.env.BRIDGE_TIMEOUT_MS ?? 180_000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -127,19 +127,25 @@ export async function runAgents(options: {
     return val;
   };
 
-  const fit = await cachedRun(
-    "fit",
-    [JSON.stringify(options.brief.topics), JSON.stringify(options.brief.avoid)],
-    async () => {
-      if (options.useStubs) return stubFit(options.snapshotPosts, options.brief, options.asOf);
-      return callBridge(
-        options.bridgeUrl,
-        "/fit",
-        { posts: bridgePosts, as_of: options.asOf, brief: options.brief },
-        z.array(FitRowSchema)
-      );
-    }
-  );
+  const fit = flags.auditor
+    ? await cachedRun(
+        "fit",
+        [JSON.stringify(options.brief.topics), JSON.stringify(options.brief.avoid)],
+        async () => {
+          if (options.useStubs) return stubFit(options.snapshotPosts, options.brief, options.asOf);
+          return callBridge(
+            options.bridgeUrl,
+            "/fit",
+            { posts: bridgePosts, as_of: options.asOf, brief: options.brief },
+            z.array(FitRowSchema)
+          );
+        }
+      )
+    : Array.from(new Set(options.snapshotPosts.map((p) => p.creator_id))).map((creator_id) => ({
+        creator_id,
+        fits: true,
+        reason: "Auditor disabled for this run",
+      }));
 
   const predictions = flags.influencer
     ? await cachedRun("predict", [], async () => {

@@ -4,7 +4,7 @@ const API_BASE = (
   "/api/v1"
 ).replace(/\/+$/, "");
 const USE_MOCK =
-  String(import.meta.env.VITE_USE_MOCK ?? "true").toLowerCase() !== "false";
+  String(import.meta.env.VITE_USE_MOCK ?? "false").toLowerCase() === "true";
 
 export const DEFAULT_LIMITS = {
   min_creators: 4,

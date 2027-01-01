@@ -1,13 +1,11 @@
-﻿annotated-doc==0.0.7
+﻿# FastAPI bridge dependencies
+annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
 click==8.5.1
 fastapi==0.169.1
 h11==0.16.0
 idna==3.22
-numpy==2.4.6
-opentelemetry-api==1.46.2
-pandas==3.1.2
 pydantic==2.14.4
 pydantic_core==2.50.5
 python-dateutil==4.0.0
@@ -16,3 +14,22 @@ typing-inspection==0.4.5
 typing_extensions==4.16.0
 tzdata==2026.6
 uvicorn==0.58.0
+
+# ML & Topic Mapper dependencies (mirrors ml/requirements.txt + ml/topics/requirements.txt)
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1
+scikit-learn==1.10.0
+lightgbm==4.7.0
+pyarrow==27.0.0
+joblib==1.6.0
+sentence-transformers==6.3.0
+transformers==5.27.1
+huggingface-hub==2.8.0
+tokenizers==0.23.3
+safetensors==0.8.0
+
+# PyTorch: install CPU wheel on non-GPU machines, or CUDA 12.8 wheel:
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   pip install torch==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+torch>=2.5.0
