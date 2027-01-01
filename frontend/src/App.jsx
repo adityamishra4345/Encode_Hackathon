@@ -107,17 +107,16 @@ function ConflictDetails({ item, name }) {
 
 export default function App() {
   const [simToggle, setSimToggle] = useState(false);
-  const [simRunning, setSimRunning] = useState(false);
   const [simResult, setSimResult] = useState(null);
   const runCounterfactualSim = () => {
-    setSimRunning(true);
-    setTimeout(() => {
-      setSimResult({
-        potentialViews: "+1.8L views",
-        reallocation: "₹1,20,000 shift",
-      });
-      setSimRunning(false);
-    }, 500);
+    const primary = plan?.disagreements?.[0] || null;
+    const excludedFirst = plan?.excluded?.[0] || null;
+    const conditions = Array.isArray(plan?.would_change_if) ? plan.would_change_if : [];
+    setSimResult({
+      subject: primary?.creator_name || excludedFirst?.name || "Excluded creator",
+      conditions,
+      note: "No simulated lift or reallocation numbers are invented; inspect backend conditions above.",
+    });
   };
   const [step, setStep] = useState("brief");
   const [text, setText] = useState(PRESETS[0][1]);
@@ -719,160 +718,162 @@ export default function App() {
               <p>Audit consensus, anomalies, and exclusion rationale across 3 verification agents</p>
             </header>
 
-            <div className="why-v2-agents">
-              <article className="why-v2-agent is-indigo">
-                <div className="why-v2-agent-top">
-                  <strong>Trend Scout</strong>
-                  <span className="why-v2-check is-indigo">✓</span>
-                </div>
-                <div className="why-v2-agent-value">Topic is growing · 94% momentum</div>
-                <div className="why-v2-agent-foot">
-                  <span>Seasonal search interest</span>
-                  <svg viewBox="0 0 64 20" className="why-v2-spark is-indigo" aria-hidden="true">
-                    <polyline fill="none" stroke="currentColor" strokeWidth="2.2" points="2,17 16,14 29,15 44,8 62,3" />
-                  </svg>
-                </div>
-              </article>
+            {(() => {
+              const primaryDisagreement = plan?.disagreements?.[0] || null;
+              const excludedList = Array.isArray(plan?.excluded) ? plan.excluded : [];
+              const targetCreator = excludedList[0] || null;
+              const creatorLabel = primaryDisagreement?.creator_name || targetCreator?.name || "None";
+              const trustVal =
+                typeof targetCreator?.trust === "number"
+                  ? targetCreator.trust
+                  : typeof primaryDisagreement?.trust === "number"
+                    ? primaryDisagreement.trust
+                    : null;
+              const trustPct = trustVal !== null ? `${Math.round(Math.max(0, Math.min(1, trustVal)) * 100)}%` : "0%";
+              const trendNote = primaryDisagreement?.trend_scout || plan?.trend?.summary || "From backend plan";
+              const auditorNote = primaryDisagreement?.campaign_auditor || primaryDisagreement?.why || "From backend plan";
+              const wouldChangeIf = Array.isArray(plan?.would_change_if) ? plan.would_change_if : [];
 
-              <article className="why-v2-agent is-teal">
-                <div className="why-v2-agent-top">
-                  <strong>Influencer Intel</strong>
-                  <span className="why-v2-check is-teal">✓</span>
-                </div>
-                <div className="why-v2-agent-value">High expected result · 2.1x historical benchmark</div>
-                <div className="why-v2-agent-foot">
-                  <span>Creator fit &amp; reach</span>
-                  <svg viewBox="0 0 64 20" className="why-v2-spark is-teal" aria-hidden="true">
-                    <path fill="none" stroke="currentColor" strokeWidth="2.2" d="M2,18 C16,18 22,4 32,4 C42,4 48,18 62,18" />
-                  </svg>
-                </div>
-              </article>
+              return (
+                <>
+                  <div className="why-v2-agents">
+                    <article className="why-v2-agent is-indigo">
+                      <div className="why-v2-agent-top">
+                        <strong>Trend Scout</strong>
+                        <span className="why-v2-check is-indigo">✓</span>
+                      </div>
+                      <div className="why-v2-agent-value">{trendNote}</div>
+                      <div className="why-v2-agent-foot">
+                        <span>Backend signal</span>
+                      </div>
+                    </article>
 
-              <article className="why-v2-agent is-amber">
-                <div className="why-v2-agent-top">
-                  <strong>Campaign Auditor</strong>
-                  <span className="why-v2-flag">DISAGREEMENT DETECTED</span>
-                </div>
-                <div className="why-v2-agent-pill">Low trust score on Creator F</div>
-                <div className="why-v2-agent-foot">
-                  <span>Unexplained spike</span>
-                  <span>Score 0.32</span>
-                </div>
-              </article>
-            </div>
+                    <article className="why-v2-agent is-teal">
+                      <div className="why-v2-agent-top">
+                        <strong>Influencer Intel</strong>
+                        <span className="why-v2-check is-teal">✓</span>
+                      </div>
+                      <div className="why-v2-agent-value">
+                        {plan?.allocations?.length ? `${plan.allocations.length} creators ranked` : "No allocations"}
+                      </div>
+                      <div className="why-v2-agent-foot">
+                        <span>Plan coverage</span>
+                      </div>
+                    </article>
 
-            <article className="why-v2-dossier">
-              <div className="why-v2-dossier-grid">
-                <div className="why-v2-dossier-left">
-                  <div className="why-v2-title-line">
-                    <h3>Creator F: rejected</h3>
-                    <span className="why-v2-badge-red">[Agents Disagreed] Low Trust Exclusion</span>
+                    <article className="why-v2-agent is-amber">
+                      <div className="why-v2-agent-top">
+                        <strong>Campaign Auditor</strong>
+                        <span className="why-v2-flag">
+                          {primaryDisagreement ? "DISAGREEMENT DETECTED" : "NO DISAGREEMENT"}
+                        </span>
+                      </div>
+                      <div className="why-v2-agent-pill">{auditorNote}</div>
+                      <div className="why-v2-agent-foot">
+                        <span>{creatorLabel}</span>
+                        <span>{trustVal !== null ? `Trust ${trustVal.toFixed(2)}` : "Trust N/A"}</span>
+                      </div>
+                    </article>
                   </div>
-                  <div className="why-v2-handle">@creator_f · Excluded from Campaign Plan</div>
-                  <p className="why-v2-quote">
-                    {(plan.disagreements?.[0]?.why) || "The spike makes the past numbers unreliable."}
-                  </p>
-                </div>
 
-                <div className="why-v2-curve-box" aria-hidden="true">
-                  <div className="why-v2-curve-band" />
-                  <div className="why-v2-curve-callout">
-                    <strong>UNEXPLAINED SPIKE:</strong>
-                    <span>+640% abnormal view spike (Oct 18–22)</span>
-                  </div>
-                  <svg viewBox="0 0 360 110" className="why-v2-curve-svg">
-                    <line x1="0" y1="88" x2="360" y2="88" stroke="#cbd5e1" strokeDasharray="4 4" />
-                    <path
-                      fill="none"
-                      stroke="#4338ca"
-                      strokeWidth="2.4"
-                      d="M0,84 C24,78 42,92 66,85 C90,78 112,91 138,84 C166,76 196,92 224,82 C240,76 248,14 256,14 C264,14 270,76 286,74 C306,72 328,84 360,82"
-                    />
-                    <circle cx="256" cy="14" r="5" fill="#e11d48" />
-                  </svg>
-                </div>
-              </div>
-
-              <div className="why-v2-evidence-row">
-                <span className="why-v2-meta-pill">View Spike Audit</span>
-                <span className="why-v2-meta-pill">Bot Risk Index 0.88</span>
-                <span className="why-v2-meta-pill">Engagement Discrepancy</span>
-                <span className="why-v2-meta-pill">4-Week Abnormal Trend</span>
-                <span className="why-v2-meta-pill">Raw Logs</span>
-              </div>
-
-              <div className="why-v2-agent-chips">
-                <div className="why-v2-chip is-indigo">
-                  <strong>Trend Scout</strong>
-                  <span>Topic is growing</span>
-                </div>
-                <div className="why-v2-chip is-teal">
-                  <strong>Influencer Intel</strong>
-                  <span>High expected result</span>
-                </div>
-                <div className="why-v2-chip is-rose">
-                  <strong>Campaign Auditor</strong>
-                  <span>Low trust (Abnormal spike detected)</span>
-                </div>
-              </div>
-            </article>
-
-            <div className="why-v2-bottom">
-              <article className="why-v2-trust-card">
-                <h3>Trust-score breakdown gauge</h3>
-                <div className="why-v2-trust-body">
-                  <div className="why-v2-donut" style={{ "--p": "32%" }}>
-                    <div>
-                      <strong>0.32</strong>
-                      <span>out of 1.0</span>
+                  <article className="why-v2-dossier">
+                    <div className="why-v2-dossier-grid">
+                      <div className="why-v2-dossier-left">
+                        <div className="why-v2-title-line">
+                          <h3>{creatorLabel}</h3>
+                          <span className="why-v2-badge-red">
+                            {primaryDisagreement ? "[Agents Disagreed]" : "Audit Summary"}
+                          </span>
+                        </div>
+                        <div className="why-v2-handle">
+                          {excludedList.length ? `${excludedList.length} excluded in plan` : "No exclusions reported"}
+                        </div>
+                        <p className="why-v2-quote">
+                          {primaryDisagreement?.why || "No disagreement reason returned by backend."}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  <div className="why-v2-metrics">
-                    <div><strong>Trust Score:</strong> 0.32 / 1.00 (Critical Threshold: 0.65)</div>
-                    <div>Data Integrity: 28%</div>
-                    <div>Audience Authenticity: 34%</div>
-                    <div>Consistency Factor: 0.22</div>
-                  </div>
-                </div>
-                <div className="why-v2-leftout">
-                  <strong>Left out:</strong> Creator F — Unexplained view spike, trust score out of 1
-                </div>
-              </article>
 
-              <article className="why-v2-sim-card">
-                <div className="why-v2-sim-head">
-                  <h3>What would change the plan</h3>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={simToggle}
-                    aria-label="Toggle counterfactual assumption"
-                    className={`why-v2-switch ${simToggle ? "is-on" : ""}`}
-                    onClick={() => setSimToggle((v) => !v)}
-                  >
-                    <span />
-                  </button>
-                </div>
-                <ul>
-                  <li>Creator F posts normally for four more weeks <span>(requires 4 consecutive weeks of baseline non-spiked metrics)</span></li>
-                  <li>Audit re-evaluation lowers anomaly weight below 15% threshold</li>
-                  <li>Re-allocate budget: Potential view lift +1.8L if cleared (+₹1,20,000 reallocation)</li>
-                </ul>
-                <button
-                  type="button"
-                  className="why-v2-sim-btn"
-                  disabled={simRunning}
-                  onClick={runCounterfactualSim}
-                >
-                  {simRunning ? "Running simulation…" : "Run Counterfactual Sim →"}
-                </button>
-                {simResult && (
-                  <div className="why-v2-sim-output">
-                    {simResult.potentialViews} · {simResult.reallocation}
+                    <div className="why-v2-agent-chips">
+                      <div className="why-v2-chip is-indigo">
+                        <strong>Trend Scout</strong>
+                        <span>{trendNote}</span>
+                      </div>
+                      <div className="why-v2-chip is-teal">
+                        <strong>Influencer Intel</strong>
+                        <span>{plan?.total_expected?.mid ? `Mid expected: ${plan.total_expected.mid}` : "Model output"}</span>
+                      </div>
+                      <div className="why-v2-chip is-rose">
+                        <strong>Campaign Auditor</strong>
+                        <span>{auditorNote}</span>
+                      </div>
+                    </div>
+                  </article>
+
+                  <div className="why-v2-bottom">
+                    <article className="why-v2-trust-card">
+                      <h3>Trust score (from plan)</h3>
+                      <div className="why-v2-trust-body">
+                        <div className="why-v2-donut" style={{ "--p": trustPct }}>
+                          <div>
+                            <strong>{trustVal !== null ? trustVal.toFixed(2) : "—"}</strong>
+                            <span>out of 1.0</span>
+                          </div>
+                        </div>
+                        <div className="why-v2-metrics">
+                          <div><strong>Subject:</strong> {creatorLabel}</div>
+                          <div><strong>Reason:</strong> {targetCreator?.reason || primaryDisagreement?.why || "—"}</div>
+                        </div>
+                      </div>
+                      <div className="why-v2-leftout">
+                        <strong>Excluded:</strong>{" "}
+                        {excludedList.length
+                          ? excludedList.map((x) => `${x.name}${typeof x.trust === "number" ? ` (${x.trust.toFixed(2)})` : ""}`).join(", ")
+                          : "None"}
+                      </div>
+                    </article>
+
+                    <article className="why-v2-sim-card">
+                      <div className="why-v2-sim-head">
+                        <h3>What would change the plan</h3>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={simToggle}
+                          aria-label="Toggle counterfactual assumption"
+                          className={`why-v2-switch ${simToggle ? "is-on" : ""}`}
+                          onClick={() => setSimToggle((v) => !v)}
+                        >
+                          <span />
+                        </button>
+                      </div>
+                      {wouldChangeIf.length ? (
+                        <ul>
+                          {wouldChangeIf.map((item, idx) => (
+                            <li key={idx}>{item}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p>No would_change_if conditions returned by backend.</p>
+                      )}
+                      <button
+                        type="button"
+                        className="why-v2-sim-btn"
+                        onClick={runCounterfactualSim}
+                      >
+                        Inspect Counterfactual Conditions →
+                      </button>
+                      {simResult && (
+                        <div className="why-v2-sim-output">
+                          <div><strong>Subject:</strong> {simResult.subject}</div>
+                          <div>{simResult.note}</div>
+                        </div>
+                      )}
+                    </article>
                   </div>
-                )}
-              </article>
-            </div>
+                </>
+              );
+            })()}
           </section>
         )}
 
