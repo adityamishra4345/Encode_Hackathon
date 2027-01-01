@@ -106,19 +106,6 @@ function ConflictDetails({ item, name }) {
 }
 
 export default function App() {
-
-  const [simToggle, setSimToggle] = useState(false);
-  const [simResult, setSimResult] = useState(null);
-  const runCounterfactualSim = () => {
-    const primary = plan?.disagreements?.[0] || null;
-    const excludedFirst = plan?.excluded?.[0] || null;
-    const conditions = Array.isArray(plan?.would_change_if) ? plan.would_change_if : [];
-    setSimResult({
-      subject: anonLabel(primary?.creator_id || excludedFirst?.creator_id || primary?.creator_name || excludedFirst?.name) || "Excluded creator",
-      conditions,
-      note: "No simulated lift or reallocation numbers are invented; inspect backend conditions above.",
-    });
-  };
   const [step, setStep] = useState("brief");
   const [text, setText] = useState(PRESETS[0][1]);
   const [asOf, setAsOf] = useState("2026-10-01");
@@ -726,171 +713,210 @@ export default function App() {
           </>
         )}
 
-        {step === "why" && plan && (
-          <section className="why-v2" aria-label="Why this plan">
-            <header className="why-v2-head">
-              <h2>Why this plan</h2>
-              <p>Audit consensus, anomalies, and exclusion rationale across 3 verification agents</p>
-            </header>
+        {step === "why" && plan && (() => {
+          const disagreements = plan.disagreements ?? [];
+          const rejectedList = plan.rejected ?? [];
+          const wouldChange = plan.would_change_if ?? [];
+          const topDisagreement = disagreements[0] ?? null;
+          const creatorNameById = Object.fromEntries([
+            ...(plan.creators ?? []).map((c) => [c.creator_id, c.name]),
+            ...rejectedList.map((r) => [r.creator_id, r.name]),
+          ]);
+          const featuredRejected =
+            (topDisagreement &&
+              rejectedList.find((r) => r.creator_id === topDisagreement.creator_id)) ||
+            rejectedList.find((r) => typeof r.trust === "number") ||
+            rejectedList[0] ||
+            null;
+          const featuredTrust =
+            featuredRejected && typeof featuredRejected.trust === "number"
+              ? featuredRejected.trust
+              : null;
+          const featuredPct =
+            featuredTrust !== null ? `${Math.round(featuredTrust * 100)}%` : "0%";
+          const featuredName = topDisagreement
+            ? creatorNameById[topDisagreement.creator_id] || topDisagreement.creator_id
+            : null;
+          const avgSelectedTrust = (() => {
+            const vals = (plan.creators ?? [])
+              .map((c) => c.trust)
+              .filter((t) => typeof t === "number");
+            if (!vals.length) return null;
+            return vals.reduce((a, b) => a + b, 0) / vals.length;
+          })();
 
-            {(() => {
-              const primaryDisagreement = plan?.disagreements?.[0] || null;
-              const excludedList = Array.isArray(plan?.excluded) ? plan.excluded : [];
-              const targetCreator = excludedList[0] || null;
-              const creatorLabel = primaryDisagreement || targetCreator ? anonLabel(primaryDisagreement?.creator_id || targetCreator?.creator_id || primaryDisagreement?.creator_name || targetCreator?.name) : "None";
-              const trustVal =
-                typeof targetCreator?.trust === "number"
-                  ? targetCreator.trust
-                  : typeof primaryDisagreement?.trust === "number"
-                    ? primaryDisagreement.trust
-                    : null;
-              const trustPct = trustVal !== null ? `${Math.round(Math.max(0, Math.min(1, trustVal)) * 100)}%` : "0%";
-              const trendNote = primaryDisagreement?.trend_scout || plan?.trend?.summary || "From backend plan";
-              const auditorNote = primaryDisagreement?.campaign_auditor || primaryDisagreement?.why || "From backend plan";
-              const wouldChangeIf = Array.isArray(plan?.would_change_if) ? plan.would_change_if : [];
+          return (
+            <section className="why-v2" aria-label="Why this plan">
+              <header className="why-v2-head">
+                <h2>Why this plan</h2>
+                <p>Live consensus, disagreements, and exclusions returned by the backend planner</p>
+              </header>
 
-              return (
-                <>
-                  <div className="why-v2-agents">
-                    <article className="why-v2-agent is-indigo">
-                      <div className="why-v2-agent-top">
-                        <strong>Trend Scout</strong>
-                        <span className="why-v2-check is-indigo">✓</span>
-                      </div>
-                      <div className="why-v2-agent-value">{trendNote}</div>
-                      <div className="why-v2-agent-foot">
-                        <span>Backend signal</span>
-                      </div>
-                    </article>
+              <div className="why-v2-agents">
+                <article className="why-v2-agent is-indigo">
+                  <div className="why-v2-agent-top">
+                    <strong>Trend Scout</strong>
+                    <span className="why-v2-check is-indigo">✓</span>
+                  </div>
+                  <div className="why-v2-agent-value">
+                    {topDisagreement
+                      ? topDisagreement.trend_scout
+                      : `${(plan.brief?.topics ?? []).length} brief topics scored`}
+                  </div>
+                  <div className="why-v2-agent-foot">
+                    <span>Active brief topics</span>
+                    <span>{(plan.brief?.topics ?? []).slice(0, 2).join(", ") || "All"}</span>
+                  </div>
+                </article>
 
-                    <article className="why-v2-agent is-teal">
-                      <div className="why-v2-agent-top">
-                        <strong>Influencer Intel</strong>
-                        <span className="why-v2-check is-teal">✓</span>
-                      </div>
-                      <div className="why-v2-agent-value">
-                        {plan?.allocations?.length ? `${plan.allocations.length} creators ranked` : "No allocations"}
-                      </div>
-                      <div className="why-v2-agent-foot">
-                        <span>Plan coverage</span>
-                      </div>
-                    </article>
+                <article className="why-v2-agent is-teal">
+                  <div className="why-v2-agent-top">
+                    <strong>Influencer Intel</strong>
+                    <span className="why-v2-check is-teal">✓</span>
+                  </div>
+                  <div className="why-v2-agent-value">
+                    {plan.total_expected
+                      ? `${plan.total_expected.mid.toLocaleString("en-IN")} expected mid views`
+                      : "No forecast returned"}
+                  </div>
+                  <div className="why-v2-agent-foot">
+                    <span>Selected creators</span>
+                    <span>{(plan.creators ?? []).length} creator{(plan.creators ?? []).length === 1 ? "" : "s"}</span>
+                  </div>
+                </article>
 
-                    <article className="why-v2-agent is-amber">
-                      <div className="why-v2-agent-top">
-                        <strong>Campaign Auditor</strong>
-                        <span className="why-v2-flag">
-                          {primaryDisagreement ? "DISAGREEMENT DETECTED" : "NO DISAGREEMENT"}
-                        </span>
+                <article className="why-v2-agent is-amber">
+                  <div className="why-v2-agent-top">
+                    <strong>Campaign Auditor</strong>
+                    <span className="why-v2-flag">
+                      {disagreements.length > 0
+                        ? `${disagreements.length} DISAGREEMENT${disagreements.length === 1 ? "" : "S"}`
+                        : "NO CONFLICTS"}
+                    </span>
+                  </div>
+                  <div className="why-v2-agent-pill">
+                    {rejectedList.length > 0
+                      ? `${rejectedList.length} creator${rejectedList.length === 1 ? "" : "s"} rejected`
+                      : "0 creators rejected"}
+                  </div>
+                  <div className="why-v2-agent-foot">
+                    <span>Avg selected trust</span>
+                    <span>{avgSelectedTrust !== null ? avgSelectedTrust.toFixed(2) : "—"}</span>
+                  </div>
+                </article>
+              </div>
+
+              {topDisagreement ? (
+                <article className="why-v2-dossier">
+                  <div className="why-v2-dossier-grid">
+                    <div className="why-v2-dossier-left">
+                      <div className="why-v2-title-line">
+                        <h3>
+                          {featuredName}: {topDisagreement.decision.replaceAll("_", " ")}
+                        </h3>
+                        <span className="why-v2-badge-red">Agents disagreed</span>
                       </div>
-                      <div className="why-v2-agent-pill">{auditorNote}</div>
-                      <div className="why-v2-agent-foot">
-                        <span>{creatorLabel}</span>
-                        <span>{trustVal !== null ? `Trust ${trustVal.toFixed(2)}` : "Trust N/A"}</span>
-                      </div>
-                    </article>
+                      <div className="why-v2-handle">{topDisagreement.creator_id}</div>
+                      <p className="why-v2-quote">{topDisagreement.why}</p>
+                    </div>
                   </div>
 
-                  <article className="why-v2-dossier">
-                    <div className="why-v2-dossier-grid">
-                      <div className="why-v2-dossier-left">
-                        <div className="why-v2-title-line">
-                          <h3>{creatorLabel}</h3>
-                          <span className="why-v2-badge-red">
-                            {primaryDisagreement ? "[Agents Disagreed]" : "Audit Summary"}
-                          </span>
-                        </div>
-                        <div className="why-v2-handle">
-                          {excludedList.length ? `${excludedList.length} excluded in plan` : "No exclusions reported"}
-                        </div>
-                        <p className="why-v2-quote">
-                          {primaryDisagreement?.why || "No disagreement reason returned by backend."}
-                        </p>
-                      </div>
+                  <div className="why-v2-agent-chips">
+                    <div className="why-v2-chip is-indigo">
+                      <strong>Trend Scout</strong>
+                      <span>{topDisagreement.trend_scout}</span>
                     </div>
-
-                    <div className="why-v2-agent-chips">
-                      <div className="why-v2-chip is-indigo">
-                        <strong>Trend Scout</strong>
-                        <span>{trendNote}</span>
-                      </div>
-                      <div className="why-v2-chip is-teal">
-                        <strong>Influencer Intel</strong>
-                        <span>{plan?.total_expected?.mid ? `Mid expected: ${plan.total_expected.mid}` : "Model output"}</span>
-                      </div>
-                      <div className="why-v2-chip is-rose">
-                        <strong>Campaign Auditor</strong>
-                        <span>{auditorNote}</span>
-                      </div>
+                    <div className="why-v2-chip is-teal">
+                      <strong>Influencer Intel</strong>
+                      <span>{topDisagreement.influencer_intel}</span>
                     </div>
-                  </article>
+                    <div className="why-v2-chip is-rose">
+                      <strong>Campaign Auditor</strong>
+                      <span>{topDisagreement.campaign_auditor}</span>
+                    </div>
+                  </div>
 
-                  <div className="why-v2-bottom">
-                    <article className="why-v2-trust-card">
-                      <h3>Trust score (from plan)</h3>
+                  {disagreements.length > 1 && (
+                    <div className="why-v2-evidence-row" style={{ marginTop: 12 }}>
+                      {disagreements.slice(1, 5).map((d) => (
+                        <span key={d.creator_id} className="why-v2-meta-pill">
+                          {creatorNameById[d.creator_id] || d.creator_id}: {d.decision.replaceAll("_", " ")}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </article>
+              ) : (
+                <article className="why-v2-dossier">
+                  <h3>No agent disagreements recorded</h3>
+                  <p className="why-v2-quote">
+                    All active agents agreed on the creator pool for this brief and cutoff date.
+                  </p>
+                </article>
+              )}
+
+              <div className="why-v2-bottom">
+                <article className="why-v2-trust-card">
+                  <h3>Rejected creator trust</h3>
+                  {featuredRejected ? (
+                    <>
                       <div className="why-v2-trust-body">
-                        <div className="why-v2-donut" style={{ "--p": trustPct }}>
+                        <div className="why-v2-donut" style={{ "--p": featuredPct }}>
                           <div>
-                            <strong>{trustVal !== null ? trustVal.toFixed(2) : "—"}</strong>
+                            <strong>{featuredTrust !== null ? featuredTrust.toFixed(2) : "—"}</strong>
                             <span>out of 1.0</span>
                           </div>
                         </div>
                         <div className="why-v2-metrics">
-                          <div><strong>Subject:</strong> {creatorLabel}</div>
-                          <div><strong>Reason:</strong> {targetCreator?.reason || primaryDisagreement?.why || "—"}</div>
+                          <div><strong>Creator:</strong> {featuredRejected.name}</div>
+                          <div><strong>ID:</strong> {featuredRejected.creator_id}</div>
+                          <div><strong>Reason:</strong> {featuredRejected.reason}</div>
+                          <div><strong>Total rejected:</strong> {rejectedList.length}</div>
                         </div>
                       </div>
-                      <div className="why-v2-leftout">
-                        <strong>Excluded:</strong>{" "}
-                        {excludedList.length
-                          ? excludedList.map((x) => `${anonLabel(x.creator_id || x.name)}${typeof x.trust === "number" ? ` (${x.trust.toFixed(2)})` : ""}`).join(", ")
-                          : "None"}
-                      </div>
-                    </article>
+                      {rejectedList.length > 1 && (
+                        <div className="why-v2-leftout">
+                          <strong>Also left out:</strong>{" "}
+                          {rejectedList
+                            .filter((r) => r.creator_id !== featuredRejected.creator_id)
+                            .slice(0, 3)
+                            .map((r) => `${r.name} (${r.reason})`)
+                            .join(" · ")}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <p className="why-v2-quote">No creators were rejected for this plan.</p>
+                  )}
+                </article>
 
-                    <article className="why-v2-sim-card">
-                      <div className="why-v2-sim-head">
-                        <h3>What would change the plan</h3>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={simToggle}
-                          aria-label="Toggle counterfactual assumption"
-                          className={`why-v2-switch ${simToggle ? "is-on" : ""}`}
-                          onClick={() => setSimToggle((v) => !v)}
-                        >
-                          <span />
-                        </button>
-                      </div>
-                      {wouldChangeIf.length ? (
-                        <ul>
-                          {wouldChangeIf.map((item, idx) => (
-                            <li key={idx}>{item}</li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p>No would_change_if conditions returned by backend.</p>
-                      )}
-                      <button
-                        type="button"
-                        className="why-v2-sim-btn"
-                        onClick={runCounterfactualSim}
-                      >
-                        Inspect Counterfactual Conditions →
-                      </button>
-                      {simResult && (
-                        <div className="why-v2-sim-output">
-                          <div><strong>Subject:</strong> {simResult.subject}</div>
-                          <div>{simResult.note}</div>
-                        </div>
-                      )}
-                    </article>
+                <article className="why-v2-sim-card">
+                  <div className="why-v2-sim-head">
+                    <h3>What would change the plan</h3>
                   </div>
-                </>
-              );
-            })()}
-          </section>
-        )}
+                  {wouldChange.length > 0 ? (
+                    <ul>
+                      {wouldChange.map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="why-v2-quote">
+                      No change triggers were returned for this plan. Ask a follow-up question in chat to test a different budget or limit.
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    className="why-v2-sim-btn"
+                    onClick={() => setStep("chat")}
+                  >
+                    Test a change in chat →
+                  </button>
+                </article>
+              </div>
+            </section>
+          );
+        })()}
 
         {step === "chat" && plan && (
           <div className="page chatpage">

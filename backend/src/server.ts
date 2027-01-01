@@ -196,7 +196,7 @@ async function startServer() {
     .update(JSON.stringify(config))
     .digest("hex");
 
-  const useStubs = (process.env.USE_STUBS ?? "true").toLowerCase() === "true";
+  const useStubs = (process.env.USE_STUBS ?? "false").toLowerCase() === "true";
   const bridgeUrl = process.env.BRIDGE_URL ?? "http://127.0.0.1:8001";
   const dbPath = process.env.DB_PATH ?? "./spend_it_right.db";
   const repo = new PlanRepository(dbPath);

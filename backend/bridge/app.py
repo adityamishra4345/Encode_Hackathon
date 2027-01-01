@@ -78,7 +78,39 @@ def _to_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
         if col not in df.columns:
             df[col] = np.nan if col == "views" else None
     df["views"] = pd.to_numeric(df["views"], errors="coerce").astype("float64")
+    for ts_col in ("published_at", "collected_at"):
+        dt = pd.to_datetime(df[ts_col], utc=True, errors="coerce")
+        df[ts_col] = dt.dt.strftime("%Y-%m-%dT%H:%M:%SZ").where(dt.notna(), None)
     return df[columns]
+
+
+def _parse_as_of_utc(as_of: str) -> pd.Timestamp:
+    ts = pd.Timestamp(as_of)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _slice_recent_window(df: pd.DataFrame, as_of: str, days: int = 65) -> pd.DataFrame:
+    """Keep only posts inside [as_of - days, as_of) for Trend Scout's 8-week window."""
+    if df.empty:
+        return df
+    cutoff = _parse_as_of_utc(as_of)
+    start = cutoff - pd.Timedelta(days=days)
+    dt = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
+    return df.loc[dt.notna() & (dt >= start) & (dt < cutoff)].copy()
+
+
+def _slice_latest_per_creator(df: pd.DataFrame, as_of: str, k: int = 20) -> pd.DataFrame:
+    """Keep each creator's latest k posts before as_of (planner inspects last 10)."""
+    if df.empty:
+        return df
+    cutoff = _parse_as_of_utc(as_of)
+    dt = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
+    sub = df.loc[dt.notna() & (dt < cutoff)].copy()
+    if sub.empty:
+        return sub
+    sub["_dt"] = dt.loc[sub.index]
+    sub = sub.sort_values("_dt", ascending=False).groupby("creator_id", sort=False).head(k)
+    return sub.drop(columns=["_dt"]).reset_index(drop=True)
 
 
 def _sanitize(obj: Any) -> Any:
@@ -127,7 +159,7 @@ def predict(req: SnapshotRequest) -> list[dict[str, Any]]:
 @app.post("/forecast")
 def forecast(req: SnapshotRequest) -> list[dict[str, Any]]:
     try:
-        df = _to_dataframe(req.posts)
+        df = _slice_recent_window(_to_dataframe(req.posts), req.as_of, days=65)
         out = _modules["forecast"](df, req.as_of)
         return _result_to_records(out)
     except Exception as exc:
@@ -137,7 +169,7 @@ def forecast(req: SnapshotRequest) -> list[dict[str, Any]]:
 @app.post("/topic-map")
 def topic_map(req: SnapshotRequest) -> list[dict[str, Any]]:
     try:
-        df = _to_dataframe(req.posts)
+        df = _slice_latest_per_creator(_to_dataframe(req.posts), req.as_of, k=20)
         out = _modules["topic_map"](df, req.as_of)
         return _result_to_records(out)
     except Exception as exc:

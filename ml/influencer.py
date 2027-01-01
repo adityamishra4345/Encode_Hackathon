@@ -1,5 +1,5 @@
 """
-Influencer Intel v1 (`ml/influencer.py`) — Member 1 contract-ready, CPU-only module.
+Influencer Intel v2 (`ml/influencer.py`) — Member 1 contract-ready, 100% CPU-only module.
 
 Backend contracts (Team Plan p. 8-9):
     predict_creators(posts, as_of)
@@ -16,6 +16,7 @@ Anti-leakage guarantees (PS p.12 Rule 4 & Team Plan p.8-9):
 """
 from __future__ import annotations
 
+from collections import Counter
 import math
 import re
 from pathlib import Path
@@ -44,6 +45,39 @@ NEWS_RE = re.compile(r"\b(breaking|news|update|alert|leaked?|latest|today)\b", r
 YEAR_RE = re.compile(r"\b202[3-7]\b")
 MONEY_RE = re.compile(r"(\$|₹|rs\.?|lakh|crore|budget|cheap|under\s+\d+|free|\bprice\b)", re.IGNORECASE)
 DEVA_RE = re.compile(r"[\u0900-\u097F]")
+TOK_RE = re.compile(r"[\w\u0900-\u097F]+", re.UNICODE)
+SPACE_RE = re.compile(r"\s+")
+STOP_TOK = {
+    "the", "and", "for", "with", "this", "that", "from", "your", "you",
+    "are", "was", "shorts", "short", "viral", "video", "youtube", "trending",
+}
+
+NEW_HIST_FEATS = [
+    "mad_log_10", "mad_log_20", "r_trim20_vs_10",
+    "days_since_last_2x_hit", "days_since_last_half_flop",
+    "streak_above_u10", "streak_below_u10",
+    "hour_bk_ratio_shrunk", "dow_hit_rate_shrunk",
+    "fmt_sh_mad_30", "fmt_lg_mad_30",
+]
+
+NEW_POST_FEATS = [
+    "dur_knn_bw025", "dur_knn_bw050", "dur_knn_bw090", "dur_knn_ess_050", "dur_knn_std_050",
+    "dur10_ratio_shrunk", "dur10_std", "dur10_count",
+    "fmt_last1_vs_fmt_med", "fmt_last3_vs_fmt_med", "fmt_slope_10",
+    "fmt_ewma_fast_vs_slow", "fmt_mad_30", "dur_vs_fmt_med_dur", "fmt_posts_30d",
+    "title_len_z_creator", "hashtag_diff_creator",
+    "title_jacc_past_y_30", "title_jacc_hit_minus_flop",
+    "dur_knn_bw010", "dur_knn_bw018", "dur_knn_300_bw025", "dur_knn_rec180_bw025",
+    "dur_knn_wmed_025", "dur_knn_ess_025", "dur_knn_same_fmt_025",
+    "jacc_idf_past_y_120", "jacc_idf_rec180_120", "jacc_idf_hit_minus_flop_120",
+    "jacc_top5_y_120", "jacc_sim_max_120", "jacc_stem_past_y_120",
+    "jacc_idf_same_fmt_120", "fmt_dur_ratio_knn",
+    # Phase D: multilingual char 4-gram kNN + joint (duration x char4) kNN + post-level calendar seasonality
+    "mo_ratio_shrunk", "qtr_ratio_shrunk", "wknd_ratio_shrunk",
+    "char4_jacc_y_80", "char4_top5_y_80", "char4_rec180_y_80",
+    "char4_hit_minus_flop_80", "char4_max_sim_80",
+    "joint_dur_char4_y_80", "joint_dur_char4_top5_80",
+]
 
 HIST_FEATS = [
     "log_hist_posts", "log_usual_10", "log_mean_10",
@@ -65,7 +99,7 @@ HIST_FEATS = [
     "past_short_share_10", "past_short_share_30", "past_short_share_all",
     "past_short_std", "past_long_std", "past_short_vs_long_gap",
     "dow_sin", "dow_cos", "hour_sin", "hour_cos", "month_sin", "month_cos",
-]
+] + NEW_HIST_FEATS
 
 POST_FEATS = HIST_FEATS + [
     "is_short", "log_duration", "is_same_fmt_as_last", "is_same_fmt_as_prev", "fmt_recency_days",
@@ -80,7 +114,7 @@ POST_FEATS = HIST_FEATS + [
     "upper_ratio", "non_ascii_ratio", "has_devanagari", "has_emoji_like",
     "is_part_series", "is_vs", "is_review", "is_live", "is_tutorial",
     "is_official", "is_news", "has_year", "has_money", "is_all_caps",
-]
+] + NEW_POST_FEATS
 
 _NON_COMPUTED_COLS = {
     "is_short", "log_duration", "dow_sin", "dow_cos", "hour_sin", "hour_cos",
@@ -105,6 +139,53 @@ def _dur_bucket(sec: float) -> int:
     if sec <= 900:
         return 4
     return 5
+
+
+def _dur_bk10(sec: float) -> int:
+    if sec <= 0: return 0
+    if sec < 15: return 1
+    if sec < 30: return 2
+    if sec < 45: return 3
+    if sec <= 65: return 4
+    if sec <= 180: return 5
+    if sec <= 480: return 6
+    if sec <= 900: return 7
+    if sec <= 1800: return 8
+    return 9
+
+
+def _tok_and_stem(s: str) -> tuple[frozenset[str], frozenset[str]]:
+    if not s:
+        return frozenset(), frozenset()
+    ws = [t for t in TOK_RE.findall(s.lower()) if len(t) >= 3 and t not in STOP_TOK]
+    return frozenset(ws), frozenset(t[:4] for t in ws if len(t) >= 4)
+
+
+def _char4_set(s: str) -> frozenset[str]:
+    if not s:
+        return frozenset()
+    t = SPACE_RE.sub(" ", s.lower().strip())
+    if len(t) < 4:
+        return frozenset((t,)) if t else frozenset()
+    out: set[str] = set()
+    for i in range(len(t) - 3):
+        g = t[i : i + 4]
+        if "  " not in g:
+            out.add(g)
+            if len(out) >= 40:
+                break
+    return frozenset(out)
+
+
+def _weighted_median(values: np.ndarray, weights: np.ndarray) -> float:
+    if len(values) == 0:
+        return 0.0
+    order = np.argsort(values)
+    v = values[order]
+    w = weights[order]
+    cs = np.cumsum(w)
+    pos = int(np.searchsorted(cs, 0.5 * cs[-1]))
+    return float(v[min(pos, len(v) - 1)])
 
 
 def _title_features(titles: list[str]) -> dict[str, np.ndarray]:
@@ -202,6 +283,7 @@ def build_features(
     df: pd.DataFrame,
     max_hist_override: int | None = None,
     query_mask: np.ndarray | None = None,
+    need_text: bool = True,
 ) -> pd.DataFrame:
     """
     Build strictly 7-day-lag tabular features per eligible post (>= 10 allowed prior posts).
@@ -228,7 +310,18 @@ def build_features(
     ish = df["is_short"].to_numpy(dtype=np.float32)
     dw_arr = df["published_at"].dt.day_of_week.to_numpy(dtype=np.int32)
     hr_arr = df["published_at"].dt.hour.to_numpy(dtype=np.int32)
+    mo_arr = (df["published_at"].dt.month.to_numpy(dtype=np.int32) - 1)
+    qtr_arr = (mo_arr // 3).astype(np.int32)
+    wknd_arr = (dw_arr >= 5).astype(np.int32)
+    hbk_arr = (hr_arr // 6).astype(np.int32)
     bk_arr = np.array([_dur_bucket(x) for x in dur], dtype=np.int32)
+    bk10_arr = np.array([_dur_bk10(x) for x in dur], dtype=np.int32)
+    titles_all = df["title"].tolist()
+    tlens_all = np.array([len(s) for s in titles_all], dtype=np.float32)
+    htags_all = np.array([s.count("#") for s in titles_all], dtype=np.float32)
+    use_text = (max_hist_override is None and need_text)
+    toks_stems_all = [_tok_and_stem(s) for s in titles_all] if use_text else None
+    c4_all = [_char4_set(s) for s in titles_all] if use_text else None
     is_q = df["_is_query"].to_numpy(dtype=bool)
 
     feat_names = [c for c in POST_FEATS if c not in _NON_COMPUTED_COLS]
@@ -241,7 +334,10 @@ def build_features(
             continue
         t_c, v_c, lv_c = ts_sec[idx], views[idx], logv[idx]
         d_c, ld_c, s_c = dur[idx], logd[idx], ish[idx]
-        dw_c, hr_c, bk_c = dw_arr[idx], hr_arr[idx], bk_arr[idx]
+        dw_c, hr_c, hbk_c = dw_arr[idx], hr_arr[idx], hbk_arr[idx]
+        mo_c, qt_c, wk_c = mo_arr[idx], qtr_arr[idx], wknd_arr[idx]
+        bk_c, b10_c = bk_arr[idx], bk10_arr[idx]
+        tl_c, ht_c = tlens_all[idx], htags_all[idx]
         q_c = is_q[idx]
         m = len(idx)
 
@@ -270,10 +366,30 @@ def build_features(
 
         sh_lv: list[float] = []
         lg_lv: list[float] = []
+        sh_ld: list[float] = []
+        lg_ld: list[float] = []
+        sh_t: list[float] = []
+        lg_t: list[float] = []
         sh_last_t = lg_last_t = -1.0
         sh_ew = lg_ew = None
+        sh_ef = sh_es = lg_ef = lg_es = None
         bk_lv: list[list[float]] = [[] for _ in range(6)]
+        b10_lv: list[list[float]] = [[] for _ in range(10)]
+        hbk_lv: list[list[float]] = [[] for _ in range(4)]
         dow_lv: list[list[float]] = [[] for _ in range(7)]
+        mo_lv: list[list[float]] = [[] for _ in range(12)]
+        qt_lv: list[list[float]] = [[] for _ in range(4)]
+        wk_lv: list[list[float]] = [[] for _ in range(2)]
+        last_2x_t = last_half_t = -1.0
+        df_cnt: Counter[str] = Counter()
+        n_seen_tok = 0
+        hist_y: list[float] = []
+        hist_t: list[float] = []
+        hist_s: list[float] = []
+        hist_ld: list[float] = []
+        hist_tok: list[frozenset[str]] = []
+        hist_stm: list[frozenset[str]] = []
+        hist_c4: list[frozenset[str]] = []
         ptr = 0
 
         for k in range(m):
@@ -292,14 +408,51 @@ def build_features(
                 plv = float(lv_c[ptr])
                 if s_c[ptr] >= 0.5:
                     sh_lv.append(plv)
+                    sh_ld.append(float(ld_c[ptr]))
+                    sh_t.append(float(t_c[ptr]))
                     sh_last_t = t_c[ptr]
                     sh_ew = plv if sh_ew is None else (0.25 * plv + 0.75 * sh_ew)
+                    sh_ef = plv if sh_ef is None else (0.40 * plv + 0.60 * sh_ef)
+                    sh_es = plv if sh_es is None else (0.12 * plv + 0.88 * sh_es)
                 else:
                     lg_lv.append(plv)
+                    lg_ld.append(float(ld_c[ptr]))
+                    lg_t.append(float(t_c[ptr]))
                     lg_last_t = t_c[ptr]
                     lg_ew = plv if lg_ew is None else (0.25 * plv + 0.75 * lg_ew)
+                    lg_ef = plv if lg_ef is None else (0.40 * plv + 0.60 * lg_ef)
+                    lg_es = plv if lg_es is None else (0.12 * plv + 0.88 * lg_es)
                 bk_lv[int(bk_c[ptr])].append(plv)
+                b10_lv[int(b10_c[ptr])].append(plv)
+                hbk_lv[int(hbk_c[ptr])].append(plv)
                 dow_lv[int(dw_c[ptr])].append(plv)
+                mo_lv[int(mo_c[ptr])].append(plv)
+                qt_lv[int(qt_c[ptr])].append(plv)
+                wk_lv[int(wk_c[ptr])].append(plv)
+                if max_hist_override is None and ptr >= 10:
+                    u_prev = float(np.median(lv_c[ptr - 10 : ptr]))
+                    yp_val = plv - u_prev
+                    if yp_val >= 0.6931:
+                        last_2x_t = float(t_c[ptr])
+                    if yp_val <= -0.6931:
+                        last_half_t = float(t_c[ptr])
+                    if toks_stems_all is not None:
+                        tk_p, sm_p = toks_stems_all[int(idx[ptr])]
+                        for w_tok in tk_p:
+                            df_cnt[w_tok] += 1
+                        n_seen_tok += 1
+                        hist_y.append(yp_val)
+                        hist_t.append(float(t_c[ptr]))
+                        hist_s.append(float(s_c[ptr]))
+                        hist_ld.append(float(ld_c[ptr]))
+                        hist_tok.append(tk_p)
+                        hist_stm.append(sm_p)
+                        hist_c4.append(c4_all[int(idx[ptr])])
+                elif toks_stems_all is not None:
+                    tk_p, _ = toks_stems_all[int(idx[ptr])]
+                    for w_tok in tk_p:
+                        df_cnt[w_tok] += 1
+                    n_seen_tok += 1
                 ptr += 1
 
             if max_hist_override is not None:
@@ -467,6 +620,237 @@ def build_features(
                 f["dur_bk_ratio_shrunk"][gi] = float((np.median(blv[-25:]) - lu10) * nbk / (nbk + 5.0))
                 f["dur_bk_std"][gi] = float(np.std(blv[-25:])) if nbk >= 2 else 0.0
 
+            # --- v2 NEW_HIST_FEATS (strictly <= t - 7d) ---
+            med20 = float(np.median(lv20))
+            f["mad_log_10"][gi] = float(np.median(np.abs(lv10 - lu10)))
+            f["mad_log_20"][gi] = float(np.median(np.abs(lv20 - med20)))
+            f["r_trim20_vs_10"][gi] = float(np.mean(sv10[2:-2]) - lu10)
+            f["days_since_last_2x_hit"][gi] = math.log1p(max(0.0, (t_c[k] - last_2x_t) / 86400.0)) if last_2x_t >= 0 else 6.0
+            f["days_since_last_half_flop"][gi] = math.log1p(max(0.0, (t_c[k] - last_half_t) / 86400.0)) if last_half_t >= 0 else 6.0
+            sa = sb = 0
+            for j in range(e - 1, max(-1, e - 11), -1):
+                if lv_c[j] > lu10:
+                    if sb > 0: break
+                    sa += 1
+                elif lv_c[j] < lu10:
+                    if sa > 0: break
+                    sb += 1
+                else:
+                    break
+            f["streak_above_u10"][gi] = float(sa)
+            f["streak_below_u10"][gi] = float(sb)
+            h_list = hbk_lv[int(hbk_c[k])]
+            if h_list:
+                nh = len(h_list)
+                f["hour_bk_ratio_shrunk"][gi] = float((np.median(h_list[-30:]) - lu10) * nh / (nh + 5.0))
+            if ndw > 0:
+                arr_d = np.array(dlv[-25:], dtype=np.float32)
+                f["dow_hit_rate_shrunk"][gi] = float((np.mean(arr_d > lu10) - 0.5) * ndw / (ndw + 5.0))
+            if len(sh_lv) >= 3:
+                ms = float(np.median(sh_lv[-30:]))
+                f["fmt_sh_mad_30"][gi] = float(np.median(np.abs(np.array(sh_lv[-30:]) - ms)))
+            if len(lg_lv) >= 3:
+                ml = float(np.median(lg_lv[-30:]))
+                f["fmt_lg_mad_30"][gi] = float(np.median(np.abs(np.array(lg_lv[-30:]) - ml)))
+
+            # --- v2 NEW_POST_FEATS: Duration kNN + 10-bucket + Within-format + Creator-local IDF Token kNN ---
+            w120 = max(0, e - 120)
+            ld_120 = ld_c[w120:e]
+            lv_120 = lv_c[w120:e] - lu10
+            d2_120 = (ld_120 - ld_c[k]) ** 2
+            for bw, key in ((0.25, "dur_knn_bw025"), (0.50, "dur_knn_bw050"), (0.90, "dur_knn_bw090")):
+                wk = np.exp(-0.5 * d2_120 / (bw * bw))
+                swk = float(wk.sum())
+                if swk > 1e-6:
+                    ess = (swk * swk) / float((wk * wk).sum() + 1e-12)
+                    wm = float((wk * lv_120).sum() / swk)
+                    f[key][gi] = wm * (ess / (ess + 4.0))
+                    if bw == 0.50:
+                        f["dur_knn_ess_050"][gi] = math.log1p(ess)
+                        f["dur_knn_std_050"][gi] = math.sqrt(max(0.0, float((wk * (lv_120 - wm) ** 2).sum() / swk)))
+
+            w300 = max(0, e - 300)
+            ld_300 = ld_c[w300:e]
+            lv_300 = lv_c[w300:e] - lu10
+            age_300 = np.maximum(0.0, (t_c[k] - t_c[w300:e]) / 86400.0)
+            d2_300 = (ld_300 - ld_c[k]) ** 2
+            for bw, key in ((0.10, "dur_knn_bw010"), (0.18, "dur_knn_bw018"), (0.25, "dur_knn_300_bw025")):
+                wk = np.exp(-0.5 * d2_300 / (bw * bw))
+                swk = float(wk.sum())
+                if swk > 1e-6:
+                    ess = (swk * swk) / float((wk * wk).sum() + 1e-12)
+                    f[key][gi] = float((wk * lv_300).sum() / swk) * (ess / (ess + 4.0))
+                    if bw == 0.25:
+                        f["dur_knn_ess_025"][gi] = math.log1p(ess)
+                        f["dur_knn_wmed_025"][gi] = _weighted_median(lv_300, wk) * (ess / (ess + 4.0))
+            w_rec = np.exp(-0.5 * d2_300 / (0.25 * 0.25)) * np.power(0.5, age_300 / 180.0)
+            swr = float(w_rec.sum())
+            if swr > 1e-6:
+                essr = (swr * swr) / float((w_rec * w_rec).sum() + 1e-12)
+                f["dur_knn_rec180_bw025"][gi] = float((w_rec * lv_300).sum() / swr) * (essr / (essr + 4.0))
+            sm_mask = (s_c[w300:e] == s_c[k])
+            if sm_mask.any():
+                wsf = np.exp(-0.5 * d2_300[sm_mask] / (0.25 * 0.25))
+                swsf = float(wsf.sum())
+                if swsf > 1e-6:
+                    essf = (swsf * swsf) / float((wsf * wsf).sum() + 1e-12)
+                    f["dur_knn_same_fmt_025"][gi] = float((wsf * lv_300[sm_mask]).sum() / swsf) * (essf / (essf + 4.0))
+                    f["fmt_dur_ratio_knn"][gi] = f["dur_knn_same_fmt_025"][gi] - float(np.median(lv_300[sm_mask]))
+
+            b10_l = b10_lv[int(b10_c[k])]
+            nb10 = len(b10_l)
+            f["dur10_count"][gi] = math.log1p(nb10)
+            if nb10 > 0:
+                f["dur10_ratio_shrunk"][gi] = float((np.median(b10_l[-25:]) - lu10) * nb10 / (nb10 + 4.0))
+                f["dur10_std"][gi] = float(np.std(b10_l[-25:])) if nb10 >= 2 else 0.0
+
+            fld = sh_ld if is_s else lg_ld
+            ft = sh_t if is_s else lg_t
+            fef = sh_ef if is_s else lg_ef
+            fes = sh_es if is_s else lg_es
+            if nf > 0:
+                fmed = float(np.median(flv[-30:]))
+                f["fmt_last1_vs_fmt_med"][gi] = float(flv[-1] - fmed)
+                f["fmt_last3_vs_fmt_med"][gi] = float(np.median(flv[-3:]) - fmed)
+                f["fmt_ewma_fast_vs_slow"][gi] = float(fef - fes)
+                f["fmt_mad_30"][gi] = float(np.median(np.abs(np.array(flv[-30:]) - fmed)))
+                f["dur_vs_fmt_med_dur"][gi] = float(ld_c[k] - np.median(fld[-20:]))
+                if nf >= 6:
+                    f10 = flv[-10:]
+                    half = len(f10) // 2
+                    f["fmt_slope_10"][gi] = float(np.mean(f10[half:]) - np.mean(f10[:half]))
+                cut30 = t_c[k] - 30 * 86400
+                f["fmt_posts_30d"][gi] = float(sum(1 for tt in ft[-40:] if tt >= cut30))
+
+            tl_h = tl_c[w120:e]
+            ht_h = ht_c[w120:e]
+            f["title_len_z_creator"][gi] = float((tl_c[k] - tl_h.mean()) / (tl_h.std() + 5.0))
+            f["hashtag_diff_creator"][gi] = float(ht_c[k] - ht_h.mean())
+
+            if toks_stems_all is not None and len(hist_y) >= 5:
+                qt, qs = toks_stems_all[gi]
+                if qt:
+                    # 40-post Jaccard (Phase B)
+                    sub_y40 = hist_y[-40:]
+                    sub_t40 = hist_tok[-40:]
+                    ws40, ys40 = [], []
+                    for yv, tv in zip(sub_y40, sub_t40):
+                        if not tv: continue
+                        inter = len(qt & tv)
+                        if inter > 0:
+                            ws40.append(inter / len(qt | tv))
+                            ys40.append(yv)
+                    if ws40:
+                        wa = np.array(ws40, dtype=np.float32)
+                        ya = np.array(ys40, dtype=np.float32)
+                        f["title_jacc_past_y_30"][gi] = float((wa * ya).sum() / (float(wa.sum()) + 0.5))
+                    ord40 = np.argsort(sub_y40)
+                    bot5, top5 = ord40[:5], ord40[-5:]
+                    hc = sum(len(qt & sub_t40[i]) / max(1, len(qt | sub_t40[i])) for i in top5 if sub_t40[i]) / len(top5)
+                    fc = sum(len(qt & sub_t40[i]) / max(1, len(qt | sub_t40[i])) for i in bot5 if sub_t40[i]) / len(bot5)
+                    f["title_jacc_hit_minus_flop"][gi] = float(hc - fc)
+
+                    # 120-post creator-local IDF Token kNN (Phase C)
+                    sub_y = hist_y[-120:]
+                    sub_t = hist_t[-120:]
+                    sub_s = hist_s[-120:]
+                    sub_tk = hist_tok[-120:]
+                    sub_sm = hist_stm[-120:]
+                    q_idf = {w_t: math.log((n_seen_tok + 1.0) / (df_cnt.get(w_t, 0) + 1.0)) + 0.5 for w_t in qt}
+                    q_norm = sum(q_idf.values()) + 1e-8
+                    sims = np.zeros(len(sub_y), dtype=np.float32)
+                    sims_stm = np.zeros(len(sub_y), dtype=np.float32)
+                    for j_t, (tk, sm) in enumerate(zip(sub_tk, sub_sm)):
+                        inter = qt & tk
+                        if inter:
+                            sims[j_t] = sum(q_idf[w_t] for w_t in inter) / (q_norm + 0.35 * len(tk - qt))
+                        if qs and sm:
+                            si = len(qs & sm)
+                            if si > 0:
+                                sims_stm[j_t] = si / len(qs | sm)
+                    ya120 = np.array(sub_y, dtype=np.float32)
+                    f["jacc_sim_max_120"][gi] = float(sims.max())
+                    pos_m = sims > 0
+                    if pos_m.any():
+                        wp = sims[pos_m]
+                        yp120 = ya120[pos_m]
+                        f["jacc_idf_past_y_120"][gi] = float((wp * yp120).sum() / (float(wp.sum()) + 0.5))
+                        ag = np.maximum(0.0, (t_c[k] - np.array(sub_t, dtype=np.float64)[pos_m]) / 86400.0)
+                        wpr = wp * np.power(0.5, ag / 180.0).astype(np.float32)
+                        f["jacc_idf_rec180_120"][gi] = float((wpr * yp120).sum() / (float(wpr.sum()) + 0.35))
+                        k_top = min(5, len(wp))
+                        ti = np.argpartition(-wp, k_top - 1)[:k_top]
+                        f["jacc_top5_y_120"][gi] = float((wp[ti] * yp120[ti]).sum() / (float(wp[ti].sum()) + 0.25))
+                        sf_m = (np.array(sub_s, dtype=np.float32) == s_c[k]) & pos_m
+                        if sf_m.any():
+                            wsf = sims[sf_m]
+                            f["jacc_idf_same_fmt_120"][gi] = float((wsf * ya120[sf_m]).sum() / (float(wsf.sum()) + 0.5))
+                    k_hf = max(5, len(ya120) // 10)
+                    ord_y = np.argsort(ya120)
+                    f["jacc_idf_hit_minus_flop_120"][gi] = float(sims[ord_y[-k_hf:]].mean() - sims[ord_y[:k_hf]].mean())
+                    sm_pos = sims_stm > 0
+                    if sm_pos.any():
+                        wsm = sims_stm[sm_pos]
+                        f["jacc_stem_past_y_120"][gi] = float((wsm * ya120[sm_pos]).sum() / (float(wsm.sum()) + 0.5))
+
+            # Phase D post-level seasonality + char4 & joint (duration x char4) kNN
+            # Matches Phase D training definition: median of log1p(views) over last 10 allowed posts
+            lu10_log = float(np.median(lv10))
+            ml_d = mo_lv[int(mo_c[k])]
+            if ml_d:
+                nm_d = len(ml_d)
+                f["mo_ratio_shrunk"][gi] = float((np.median(ml_d[-30:]) - lu10_log) * nm_d / (nm_d + 5.0))
+            ql_d = qt_lv[int(qt_c[k])]
+            if ql_d:
+                nq_d = len(ql_d)
+                f["qtr_ratio_shrunk"][gi] = float((np.median(ql_d[-40:]) - lu10_log) * nq_d / (nq_d + 5.0))
+            wl_d = wk_lv[int(wk_c[k])]
+            if wl_d:
+                nw_d = len(wl_d)
+                f["wknd_ratio_shrunk"][gi] = float((np.median(wl_d[-40:]) - lu10_log) * nw_d / (nw_d + 5.0))
+
+            if c4_all is not None and len(hist_y) >= 5:
+                qc4 = c4_all[gi]
+                if qc4:
+                    sub_y8 = hist_y[-80:]
+                    sub_t8 = hist_t[-80:]
+                    sub_ld8 = hist_ld[-80:]
+                    sub_c4 = hist_c4[-80:]
+                    csims = np.zeros(len(sub_y8), dtype=np.float32)
+                    qlen = len(qc4)
+                    for jc, tc4 in enumerate(sub_c4):
+                        if not tc4:
+                            continue
+                        inter = len(qc4 & tc4)
+                        if inter > 0:
+                            csims[jc] = inter / (qlen + len(tc4) - inter)
+                    ya8 = np.array(sub_y8, dtype=np.float32)
+                    f["char4_max_sim_80"][gi] = float(csims.max())
+                    cpos = csims > 0
+                    if cpos.any():
+                        wp = csims[cpos]
+                        yp = ya8[cpos]
+                        f["char4_jacc_y_80"][gi] = float((wp * yp).sum() / (float(wp.sum()) + 0.5))
+                        ag = np.maximum(0.0, (float(t_c[k]) - np.array(sub_t8, dtype=np.float64)[cpos]) / 86400.0)
+                        wpr = wp * np.power(0.5, ag / 180.0).astype(np.float32)
+                        f["char4_rec180_y_80"][gi] = float((wpr * yp).sum() / (float(wpr.sum()) + 0.35))
+                        kt = min(5, len(wp))
+                        ti = np.argpartition(-wp, kt - 1)[:kt]
+                        f["char4_top5_y_80"][gi] = float((wp[ti] * yp[ti]).sum() / (float(wp[ti].sum()) + 0.25))
+                    kh = max(5, len(ya8) // 10)
+                    oy = np.argsort(ya8)
+                    f["char4_hit_minus_flop_80"][gi] = float(csims[oy[-kh:]].mean() - csims[oy[:kh]].mean())
+                    da = np.array(sub_ld8, dtype=np.float32) - float(ld_c[k])
+                    dw = np.exp(-0.5 * (da * da) / (0.35 * 0.35)).astype(np.float32)
+                    jw = dw * (0.08 + csims)
+                    sjw = float(jw.sum())
+                    if sjw > 1e-6:
+                        ess = (sjw * sjw) / float((jw * jw).sum() + 1e-12)
+                        f["joint_dur_char4_y_80"][gi] = float((jw * ya8).sum() / sjw) * (ess / (ess + 4.0))
+                        kj = min(5, len(jw))
+                        tj = np.argpartition(-jw, kj - 1)[:kj]
+                        f["joint_dur_char4_top5_80"][gi] = float((jw[tj] * ya8[tj]).sum() / (float(jw[tj].sum()) + 0.25))
+
     mask = (hist_posts >= 10) & is_q
     if not mask.any():
         return pd.DataFrame()
@@ -500,43 +884,71 @@ def build_features(
 
 
 def fit_point_and_range(tr: pd.DataFrame, feats: list[str], n_estimators: int) -> dict[str, Any]:
-    """Fit 2-seed bagged LightGBM L1 + quantile q10/q90 + CQR delta from last 10% of train."""
-    X_tr, y_tr = tr[feats].to_numpy(dtype=np.float32), tr["y"].to_numpy(dtype=np.float32)
-    point_models = []
-    for seed in (101, 1101):
-        m = lgb.LGBMRegressor(
-            objective="regression_l1", n_estimators=n_estimators, learning_rate=0.025,
-            num_leaves=127, min_child_samples=200, subsample=0.75, subsample_freq=1,
-            colsample_bytree=0.55, reg_alpha=3.0, reg_lambda=25.0,
-            n_jobs=-1, random_state=seed, verbose=-1,
-        )
-        m.fit(X_tr, y_tr)
-        point_models.append(m)
+    """Fit 4-model CPU blend (L1x2 + Huber + ExtraTrees) + 2-model quantile CQR range."""
+    X_tr = np.nan_to_num(tr[feats].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    y_tr = tr["y"].to_numpy(dtype=np.float32)
+    base = dict(
+        learning_rate=0.025, num_leaves=63, min_child_samples=300,
+        subsample=0.75, subsample_freq=1, colsample_bytree=0.55,
+        reg_alpha=3.0, reg_lambda=25.0, n_jobs=-1, verbose=-1,
+    )
+    point_models = [
+        lgb.LGBMRegressor(objective="regression_l1", n_estimators=n_estimators, random_state=101, **base).fit(X_tr, y_tr),
+        lgb.LGBMRegressor(objective="regression_l1", n_estimators=n_estimators, random_state=1101, **base).fit(X_tr, y_tr),
+        lgb.LGBMRegressor(objective="huber", alpha=1.0, n_estimators=n_estimators, random_state=42, **base).fit(X_tr, y_tr),
+        lgb.LGBMRegressor(objective="regression_l1", extra_trees=True, n_estimators=n_estimators + 200, random_state=7, **base).fit(X_tr, y_tr),
+    ]
 
     q_params = dict(
-        objective="quantile", n_estimators=600, learning_rate=0.035,
+        objective="quantile", n_estimators=650, learning_rate=0.035,
         num_leaves=63, min_child_samples=150, subsample=0.8, subsample_freq=1,
         colsample_bytree=0.65, reg_alpha=2.0, reg_lambda=15.0,
-        n_jobs=-1, random_state=42, verbose=-1,
+        n_jobs=-1, verbose=-1,
     )
     t_cut = tr["published_at"].quantile(0.90)
     tr_fit, tr_cal = tr[tr["published_at"] <= t_cut], tr[tr["published_at"] > t_cut]
-    q10_c = lgb.LGBMRegressor(alpha=0.10, **q_params).fit(tr_fit[feats].to_numpy(dtype=np.float32), tr_fit["y"].to_numpy(dtype=np.float32))
-    q90_c = lgb.LGBMRegressor(alpha=0.90, **q_params).fit(tr_fit[feats].to_numpy(dtype=np.float32), tr_fit["y"].to_numpy(dtype=np.float32))
+    Xf = np.nan_to_num(tr_fit[feats].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    yf = tr_fit["y"].to_numpy(dtype=np.float32)
+    Xc = np.nan_to_num(tr_cal[feats].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     cal_y = tr_cal["y"].to_numpy(dtype=np.float32)
-    scores = np.maximum(q10_c.predict(tr_cal[feats].to_numpy(dtype=np.float32)) - cal_y,
-                        cal_y - q90_c.predict(tr_cal[feats].to_numpy(dtype=np.float32)))
+
+    q10c = 0.5 * (
+        lgb.LGBMRegressor(alpha=0.10, random_state=42, **q_params).fit(Xf, yf).predict(Xc)
+        + lgb.LGBMRegressor(alpha=0.10, extra_trees=True, random_state=7, **q_params).fit(Xf, yf).predict(Xc)
+    )
+    q90c = 0.5 * (
+        lgb.LGBMRegressor(alpha=0.90, random_state=42, **q_params).fit(Xf, yf).predict(Xc)
+        + lgb.LGBMRegressor(alpha=0.90, extra_trees=True, random_state=7, **q_params).fit(Xf, yf).predict(Xc)
+    )
+    scores = np.maximum(q10c - cal_y, cal_y - q90c)
     delta = float(np.quantile(scores, min(1.0, math.ceil(0.80 * (len(scores) + 1)) / len(scores))))
 
-    q10 = lgb.LGBMRegressor(alpha=0.10, **q_params).fit(X_tr, y_tr)
-    q90 = lgb.LGBMRegressor(alpha=0.90, **q_params).fit(X_tr, y_tr)
-    return {"point_models": point_models, "q10": q10, "q90": q90, "delta": delta, "features": list(feats)}
+    q10_models = [
+        lgb.LGBMRegressor(alpha=0.10, random_state=42, **q_params).fit(X_tr, y_tr),
+        lgb.LGBMRegressor(alpha=0.10, extra_trees=True, random_state=7, **q_params).fit(X_tr, y_tr),
+    ]
+    q90_models = [
+        lgb.LGBMRegressor(alpha=0.90, random_state=42, **q_params).fit(X_tr, y_tr),
+        lgb.LGBMRegressor(alpha=0.90, extra_trees=True, random_state=7, **q_params).fit(X_tr, y_tr),
+    ]
+    return {
+        "point_models": point_models,
+        "q10_models": q10_models,
+        "q90_models": q90_models,
+        "delta": delta,
+        "features": list(feats),
+        "version": "v2_cpu_blend4",
+    }
 
 
 def _predict_bundle(bundle: dict[str, Any], feat_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    X = feat_df[bundle["features"]].to_numpy(dtype=np.float32)
+    X = np.nan_to_num(feat_df[bundle["features"]].to_numpy(dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     mid = sum(m.predict(X) for m in bundle["point_models"]) / len(bundle["point_models"])
-    lo_r, hi_r = bundle["q10"].predict(X), bundle["q90"].predict(X)
+    if "q10_models" in bundle:
+        lo_r = sum(m.predict(X) for m in bundle["q10_models"]) / len(bundle["q10_models"])
+        hi_r = sum(m.predict(X) for m in bundle["q90_models"]) / len(bundle["q90_models"])
+    else:
+        lo_r, hi_r = bundle["q10"].predict(X), bundle["q90"].predict(X)
     d = float(bundle["delta"])
     lo = np.minimum(lo_r, hi_r) - d
     hi = np.maximum(lo_r, hi_r) + d
@@ -586,7 +998,7 @@ def predict_creators(posts: pd.DataFrame | Iterable[dict[str, Any]], as_of: Any)
     q_mask = np.zeros(len(comb), dtype=bool)
     q_mask[len(df):] = True
 
-    feat_df = build_features(comb, query_mask=q_mask)
+    feat_df = build_features(comb, query_mask=q_mask, need_text=False)
     if feat_df.empty:
         return pd.DataFrame(columns=cols_out)
 
@@ -657,7 +1069,7 @@ def bootstrap_ci_mae(y: np.ndarray, pred: np.ndarray, creator_ids: np.ndarray, n
 def _report_bundle(name: str, bundle: dict[str, Any], tr: pd.DataFrame, ts: pd.DataFrame, tu: pd.DataFrame, tu3: pd.DataFrame) -> None:
     base_lo, base_hi = float(np.quantile(tr["y"], 0.10)), float(np.quantile(tr["y"], 0.90))
     base_w = base_hi - base_lo
-    print(f"\n=== {name} ({len(bundle['features'])} features, 2-seed LightGBM L1) ===")
+    print(f"\n=== {name} ({len(bundle['features'])} features, 4-model CPU blend) ===")
     for label, df in [("tuning_seen", ts), ("tuning_unseen", tu), ("tuning_unseen_3post", tu3)]:
         y = df["y"].to_numpy(dtype=np.float32)
         _, mid, _ = _predict_bundle(bundle, df)
@@ -686,8 +1098,8 @@ def main():
     tu = df[(df["split"] == "tuning") & (df["is_unseen"])].reset_index(drop=True)
     tu3 = df_u3[df_u3["split"] == "tuning"].reset_index(drop=True)
 
-    b_creators = fit_point_and_range(tr, HIST_FEATS, 450)
-    b_posts = fit_point_and_range(tr, POST_FEATS, 900)
+    b_creators = fit_point_and_range(tr, HIST_FEATS, 550)
+    b_posts = fit_point_and_range(tr, POST_FEATS, 1200)
 
     ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
     joblib.dump({"creators": b_creators, "posts": b_posts, "train_end": "2026-08-06"}, MODEL_PATH, compress=3)
