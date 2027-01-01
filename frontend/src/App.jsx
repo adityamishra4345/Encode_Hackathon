@@ -106,6 +106,21 @@ function ConflictDetails({ item, name }) {
 }
 
 export default function App() {
+
+  const anonIndex = new Map();
+  [...(plan?.allocations ?? []), ...(plan?.creators ?? []), ...(plan?.excluded ?? []), ...(plan?.rejected ?? []), ...(plan?.disagreements ?? [])].forEach((row) => {
+    const id = row?.creator_id || row?.id || row?.creator_name || row?.name;
+    if (id && !anonIndex.has(id)) {
+      const idx = anonIndex.size;
+      const label = idx < 26 ? `Creator ${String.fromCharCode(65 + idx)}` : `Creator ${idx + 1}`;
+      anonIndex.set(id, label);
+    }
+  });
+  const anonLabel = (idOrName) => {
+    if (!idOrName) return "Creator";
+    return anonIndex.get(idOrName) || "Creator";
+  };
+
   const [simToggle, setSimToggle] = useState(false);
   const [simResult, setSimResult] = useState(null);
   const runCounterfactualSim = () => {
@@ -113,7 +128,7 @@ export default function App() {
     const excludedFirst = plan?.excluded?.[0] || null;
     const conditions = Array.isArray(plan?.would_change_if) ? plan.would_change_if : [];
     setSimResult({
-      subject: primary?.creator_name || excludedFirst?.name || "Excluded creator",
+      subject: anonLabel(primary?.creator_id || excludedFirst?.creator_id || primary?.creator_name || excludedFirst?.name) || "Excluded creator",
       conditions,
       note: "No simulated lift or reallocation numbers are invented; inspect backend conditions above.",
     });
@@ -222,8 +237,7 @@ export default function App() {
   const conflict = (id) =>
     plan?.disagreements?.find((d) => d.creator_id === id);
   const nameOf = (id) =>
-    [...creators, ...(plan?.rejected ?? [])].find((c) => c.creator_id === id)
-      ?.name ?? id;
+    anonLabel(id);
   const approved = plan?.status === "approved";
 
   const tickerItems = [
@@ -532,7 +546,7 @@ export default function App() {
                           <i />
                           <b />
                         </span>
-                        <strong>{c.name}</strong>
+                        <strong>{anonLabel(c.creator_id || c.name)}</strong>
                         <span className="muted small">{inr(c.amount_inr)}</span>
                       </button>
                     ))}
@@ -568,7 +582,7 @@ export default function App() {
                     </svg>
                     <div>
                       <strong>{inr(chosen.amount_inr)}</strong>
-                      <span className="muted small">{chosen.name}</span>
+                      <span className="muted small">{anonLabel(chosen.creator_id || chosen.name)}</span>
                     </div>
                   </div>
                   <div className="legend">
@@ -578,7 +592,7 @@ export default function App() {
                         onClick={() => setPicked(c.creator_id)}
                       >
                         <i style={{ background: COLORS[i % COLORS.length] }} />
-                        {c.name}
+                        {anonLabel(c.creator_id || c.name)}
                       </button>
                     ))}
                   </div>
@@ -586,7 +600,7 @@ export default function App() {
                   <div>
                     {creators.map((c, i) => (
                       <div className="trust small" key={c.creator_id}>
-                        <span>{c.name}</span>
+                        <span>{anonLabel(c.creator_id || c.name)}</span>
                         <div
                           className="meter"
                           style={{ "--v": c.trust, "--max": 1 }}
@@ -629,14 +643,14 @@ export default function App() {
                     >
                       <span className="who">
                         <i className="avatar">
-                          {c.name
+                          {anonLabel(c.creator_id || c.name)
                             .split(" ")
                             .map((w) => w[0])
                             .join("")
                             .slice(0, 2)}
                         </i>
                         <span>
-                          <strong>{c.name}</strong>
+                          <strong>{anonLabel(c.creator_id || c.name)}</strong>
                           <br />
                           <span className="muted small">
                             {views(c.followers)} followers
@@ -671,7 +685,7 @@ export default function App() {
                 <aside className="panel drawer stack" aria-live="polite">
                   <div className="row between" style={{ flexWrap: "nowrap" }}>
                     <div>
-                      <h3>{chosen.name}</h3>
+                      <h3>{anonLabel(chosen.creator_id || chosen.name)}</h3>
                       <p className="muted small">
                         Usually gets {views(chosen.usual_result)} views · trust
                         score out of 1
@@ -702,7 +716,7 @@ export default function App() {
                   {conflict(chosen.creator_id) && (
                     <ConflictDetails
                       item={conflict(chosen.creator_id)}
-                      name={chosen.name}
+                      name={anonLabel(chosen.creator_id || chosen.name)}
                     />
                   )}
                 </aside>
@@ -722,7 +736,7 @@ export default function App() {
               const primaryDisagreement = plan?.disagreements?.[0] || null;
               const excludedList = Array.isArray(plan?.excluded) ? plan.excluded : [];
               const targetCreator = excludedList[0] || null;
-              const creatorLabel = primaryDisagreement?.creator_name || targetCreator?.name || "None";
+              const creatorLabel = primaryDisagreement || targetCreator ? anonLabel(primaryDisagreement?.creator_id || targetCreator?.creator_id || primaryDisagreement?.creator_name || targetCreator?.name) : "None";
               const trustVal =
                 typeof targetCreator?.trust === "number"
                   ? targetCreator.trust
@@ -828,7 +842,7 @@ export default function App() {
                       <div className="why-v2-leftout">
                         <strong>Excluded:</strong>{" "}
                         {excludedList.length
-                          ? excludedList.map((x) => `${x.name}${typeof x.trust === "number" ? ` (${x.trust.toFixed(2)})` : ""}`).join(", ")
+                          ? excludedList.map((x) => `${anonLabel(x.creator_id || x.name)}${typeof x.trust === "number" ? ` (${x.trust.toFixed(2)})` : ""}`).join(", ")
                           : "None"}
                       </div>
                     </article>
@@ -956,7 +970,7 @@ export default function App() {
                 </div>
                 {creators.map((c) => (
                   <div key={c.creator_id}>
-                    <dt>{c.name}</dt>
+                    <dt>{anonLabel(c.creator_id || c.name)}</dt>
                     <dd>{inr(c.amount_inr)}</dd>
                   </div>
                 ))}
@@ -991,7 +1005,7 @@ export default function App() {
                   return (
                     <div key={c.creator_id} className="approve-ledger-row">
                       <div>
-                        <strong>{c.name}</strong>
+                        <strong>{anonLabel(c.creator_id || c.name)}</strong>
                         <small>{c.posts} × {inr(c.price_per_post_inr)}</small>
                       </div>
                       <div className="right">
