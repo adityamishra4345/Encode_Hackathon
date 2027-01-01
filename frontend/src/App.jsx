@@ -111,6 +111,21 @@ export default function App() {
   const [asOf, setAsOf] = useState("2026-10-01");
   const [brief, setBrief] = useState(null);
   const [plan, setPlan] = useState(null);
+
+  const anonIndex = new Map();
+  [...(plan?.allocations ?? []), ...(plan?.creators ?? []), ...(plan?.excluded ?? []), ...(plan?.rejected ?? []), ...(plan?.disagreements ?? [])].forEach((row) => {
+    const id = row?.creator_id || row?.id || row?.creator_name || row?.name;
+    if (id && !anonIndex.has(id)) {
+      const idx = anonIndex.size;
+      const label = idx < 26 ? `Creator ${String.fromCharCode(65 + idx)}` : `Creator ${idx + 1}`;
+      anonIndex.set(id, label);
+    }
+  });
+  const anonLabel = (idOrName) => {
+    if (!idOrName) return "Creator";
+    return anonIndex.get(idOrName) || "Creator";
+  };
+
   const [picked, setPicked] = useState(null);
   const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState("");
@@ -210,8 +225,7 @@ export default function App() {
   const conflict = (id) =>
     plan?.disagreements?.find((d) => d.creator_id === id);
   const nameOf = (id) =>
-    [...creators, ...(plan?.rejected ?? [])].find((c) => c.creator_id === id)
-      ?.name ?? id;
+    anonLabel(id);
   const approved = plan?.status === "approved";
 
   const tickerItems = [
@@ -441,7 +455,7 @@ export default function App() {
               <div>
                 <span className="muted">Planned spend</span>
                 <strong>{inr(plan.spent_inr)}</strong>
-                <span className="muted small">of {inr(budget)}</span>
+                <span className="muted small">of {inr(budget)} · simulated rates</span>
                 <div
                   className="meter"
                   style={{ "--v": plan.spent_inr, "--max": budget }}
@@ -520,8 +534,8 @@ export default function App() {
                           <i />
                           <b />
                         </span>
-                        <strong>{c.name}</strong>
-                        <span className="muted small">{inr(c.amount_inr)}</span>
+                        <strong>{anonLabel(c.creator_id || c.name)}</strong>
+                        <span className="muted small">{inr(c.amount_inr)} (simulated)</span>
                       </button>
                     ))}
                   </div>
@@ -556,7 +570,7 @@ export default function App() {
                     </svg>
                     <div>
                       <strong>{inr(chosen.amount_inr)}</strong>
-                      <span className="muted small">{chosen.name}</span>
+                      <span className="muted small">{anonLabel(chosen.creator_id || chosen.name)}</span>
                     </div>
                   </div>
                   <div className="legend">
@@ -566,7 +580,7 @@ export default function App() {
                         onClick={() => setPicked(c.creator_id)}
                       >
                         <i style={{ background: COLORS[i % COLORS.length] }} />
-                        {c.name}
+                        {anonLabel(c.creator_id || c.name)}
                       </button>
                     ))}
                   </div>
@@ -574,7 +588,7 @@ export default function App() {
                   <div>
                     {creators.map((c, i) => (
                       <div className="trust small" key={c.creator_id}>
-                        <span>{c.name}</span>
+                        <span>{anonLabel(c.creator_id || c.name)}</span>
                         <div
                           className="meter"
                           style={{ "--v": c.trust, "--max": 1 }}
@@ -617,14 +631,14 @@ export default function App() {
                     >
                       <span className="who">
                         <i className="avatar">
-                          {c.name
+                          {anonLabel(c.creator_id || c.name)
                             .split(" ")
                             .map((w) => w[0])
                             .join("")
                             .slice(0, 2)}
                         </i>
                         <span>
-                          <strong>{c.name}</strong>
+                          <strong>{anonLabel(c.creator_id || c.name)}</strong>
                           <br />
                           <span className="muted small">
                             {views(c.followers)} followers
@@ -643,7 +657,7 @@ export default function App() {
                         <strong>{inr(c.amount_inr)}</strong>
                         <br />
                         <span className="muted small">
-                          {c.posts} × {inr(c.price_per_post_inr)}
+                          {c.posts} × {inr(c.price_per_post_inr)} (assumed)
                         </span>
                       </span>
                     </button>
@@ -659,7 +673,7 @@ export default function App() {
                 <aside className="panel drawer stack" aria-live="polite">
                   <div className="row between" style={{ flexWrap: "nowrap" }}>
                     <div>
-                      <h3>{chosen.name}</h3>
+                      <h3>{anonLabel(chosen.creator_id || chosen.name)}</h3>
                       <p className="muted small">
                         Usually gets {views(chosen.usual_result)} views · trust
                         score out of 1
@@ -690,7 +704,7 @@ export default function App() {
                   {conflict(chosen.creator_id) && (
                     <ConflictDetails
                       item={conflict(chosen.creator_id)}
-                      name={chosen.name}
+                      name={anonLabel(chosen.creator_id || chosen.name)}
                     />
                   )}
                 </aside>
@@ -983,7 +997,7 @@ export default function App() {
                 </div>
                 {creators.map((c) => (
                   <div key={c.creator_id}>
-                    <dt>{c.name}</dt>
+                    <dt>{anonLabel(c.creator_id || c.name)}</dt>
                     <dd>{inr(c.amount_inr)}</dd>
                   </div>
                 ))}
@@ -1018,8 +1032,8 @@ export default function App() {
                   return (
                     <div key={c.creator_id} className="approve-ledger-row">
                       <div>
-                        <strong>{c.name}</strong>
-                        <small>{c.posts} × {inr(c.price_per_post_inr)}</small>
+                        <strong>{anonLabel(c.creator_id || c.name)}</strong>
+                        <small>{c.posts} × {inr(c.price_per_post_inr)} (assumed)</small>
                       </div>
                       <div className="right">
                         <strong>{inr(c.amount_inr)}</strong>
