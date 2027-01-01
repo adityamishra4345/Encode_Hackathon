@@ -467,7 +467,7 @@ export default function App() {
               <div>
                 <span className="muted">Planned spend</span>
                 <strong>{inr(plan.spent_inr)}</strong>
-                <span className="muted small">of {inr(budget)}</span>
+                <span className="muted small">of {inr(budget)} · simulated rates</span>
                 <div
                   className="meter"
                   style={{ "--v": plan.spent_inr, "--max": budget }}
@@ -547,7 +547,7 @@ export default function App() {
                           <b />
                         </span>
                         <strong>{anonLabel(c.creator_id || c.name)}</strong>
-                        <span className="muted small">{inr(c.amount_inr)}</span>
+                        <span className="muted small">{inr(c.amount_inr)} (simulated)</span>
                       </button>
                     ))}
                   </div>
@@ -669,7 +669,7 @@ export default function App() {
                         <strong>{inr(c.amount_inr)}</strong>
                         <br />
                         <span className="muted small">
-                          {c.posts} × {inr(c.price_per_post_inr)}
+                          {c.posts} × {inr(c.price_per_post_inr)} (assumed)
                         </span>
                       </span>
                     </button>
@@ -1006,7 +1006,7 @@ export default function App() {
                     <div key={c.creator_id} className="approve-ledger-row">
                       <div>
                         <strong>{anonLabel(c.creator_id || c.name)}</strong>
-                        <small>{c.posts} × {inr(c.price_per_post_inr)}</small>
+                        <small>{c.posts} × {inr(c.price_per_post_inr)} (assumed)</small>
                       </div>
                       <div className="right">
                         <strong>{inr(c.amount_inr)}</strong>
