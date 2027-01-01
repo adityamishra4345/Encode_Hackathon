@@ -107,20 +107,6 @@ function ConflictDetails({ item, name }) {
 
 export default function App() {
 
-  const anonIndex = new Map();
-  [...(plan?.allocations ?? []), ...(plan?.creators ?? []), ...(plan?.excluded ?? []), ...(plan?.rejected ?? []), ...(plan?.disagreements ?? [])].forEach((row) => {
-    const id = row?.creator_id || row?.id || row?.creator_name || row?.name;
-    if (id && !anonIndex.has(id)) {
-      const idx = anonIndex.size;
-      const label = idx < 26 ? `Creator ${String.fromCharCode(65 + idx)}` : `Creator ${idx + 1}`;
-      anonIndex.set(id, label);
-    }
-  });
-  const anonLabel = (idOrName) => {
-    if (!idOrName) return "Creator";
-    return anonIndex.get(idOrName) || "Creator";
-  };
-
   const [simToggle, setSimToggle] = useState(false);
   const [simResult, setSimResult] = useState(null);
   const runCounterfactualSim = () => {
@@ -138,6 +124,21 @@ export default function App() {
   const [asOf, setAsOf] = useState("2026-10-01");
   const [brief, setBrief] = useState(null);
   const [plan, setPlan] = useState(null);
+
+  const anonIndex = new Map();
+  [...(plan?.allocations ?? []), ...(plan?.creators ?? []), ...(plan?.excluded ?? []), ...(plan?.rejected ?? []), ...(plan?.disagreements ?? [])].forEach((row) => {
+    const id = row?.creator_id || row?.id || row?.creator_name || row?.name;
+    if (id && !anonIndex.has(id)) {
+      const idx = anonIndex.size;
+      const label = idx < 26 ? `Creator ${String.fromCharCode(65 + idx)}` : `Creator ${idx + 1}`;
+      anonIndex.set(id, label);
+    }
+  });
+  const anonLabel = (idOrName) => {
+    if (!idOrName) return "Creator";
+    return anonIndex.get(idOrName) || "Creator";
+  };
+
   const [picked, setPicked] = useState(null);
   const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState("");
