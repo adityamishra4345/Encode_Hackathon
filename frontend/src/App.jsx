@@ -114,7 +114,7 @@ export default function App() {
 
   const anonIndex = new Map();
   [...(plan?.allocations ?? []), ...(plan?.creators ?? []), ...(plan?.excluded ?? []), ...(plan?.rejected ?? []), ...(plan?.disagreements ?? [])].forEach((row) => {
-    const id = row?.creator_id || row?.id || row?.creator_name || row?.name;
+    const id = row?.creator_id || row?.id || "";
     if (id && !anonIndex.has(id)) {
       const idx = anonIndex.size;
       const label = idx < 26 ? `Creator ${String.fromCharCode(65 + idx)}` : `Creator ${idx + 1}`;
@@ -735,7 +735,7 @@ export default function App() {
           const featuredPct =
             featuredTrust !== null ? `${Math.round(featuredTrust * 100)}%` : "0%";
           const featuredName = topDisagreement
-            ? creatorNameById[topDisagreement.creator_id] || topDisagreement.creator_id
+            ? creatorNameById[topDisagreement.creator_id] || "Creator"
             : null;
           const avgSelectedTrust = (() => {
             const vals = (plan.creators ?? [])
@@ -816,7 +816,7 @@ export default function App() {
                         </h3>
                         <span className="why-v2-badge-red">Agents disagreed</span>
                       </div>
-                      <div className="why-v2-handle">{topDisagreement.creator_id}</div>
+                      <div className="why-v2-handle">{creatorNameById[topDisagreement.creator_id] || "Creator"}</div>
                       <p className="why-v2-quote">{topDisagreement.why}</p>
                     </div>
                   </div>
@@ -840,7 +840,7 @@ export default function App() {
                     <div className="why-v2-evidence-row" style={{ marginTop: 12 }}>
                       {disagreements.slice(1, 5).map((d) => (
                         <span key={d.creator_id} className="why-v2-meta-pill">
-                          {creatorNameById[d.creator_id] || d.creator_id}: {d.decision.replaceAll("_", " ")}
+                          {creatorNameById[d.creator_id] || "Creator"}: {d.decision.replaceAll("_", " ")}
                         </span>
                       ))}
                     </div>
@@ -868,8 +868,7 @@ export default function App() {
                           </div>
                         </div>
                         <div className="why-v2-metrics">
-                          <div><strong>Creator:</strong> {featuredRejected.name}</div>
-                          <div><strong>ID:</strong> {featuredRejected.creator_id}</div>
+                          <div><strong>Creator:</strong> {creatorNameById[featuredRejected.creator_id] || featuredRejected.name || "Creator"}</div>
                           <div><strong>Reason:</strong> {featuredRejected.reason}</div>
                           <div><strong>Total rejected:</strong> {rejectedList.length}</div>
                         </div>

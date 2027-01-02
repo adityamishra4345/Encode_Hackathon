@@ -98,7 +98,7 @@ export const SAMPLE_PLAN = {
       amount_inr: 36000,
       usual_result: 14000,
       expected: { low: 28000, mid: 47000, high: 80000 },
-      trust: 0.88,
+      trust: null,
       flags: [],
       reasons: ["Sample reason: recent posts beat the usual result"],
       evidence: [{ type: "post", id: "sample_c_105", note: "Sample post" }],
@@ -135,9 +135,9 @@ export const SAMPLE_PLAN = {
   rejected: [
     {
       creator_id: "c_106",
-      name: "Creator F",
+      name: "Creator B",
       reason: "Unexplained view spike",
-      trust: 0.32,
+      trust: null,
       flags: ["view_spike"],
     },
   ],
@@ -151,7 +151,7 @@ export const SAMPLE_PLAN = {
       why: "The spike makes the past numbers unreliable",
     },
   ],
-  would_change_if: ["Creator F posts normally for four more weeks"],
+  would_change_if: ["Creator B meets cadence and audience thresholds on the next refresh"],
   meta: { llm_model: "mock-planner-v1", llm_cost_inr: 0, seconds: 0.4 },
 };
 
